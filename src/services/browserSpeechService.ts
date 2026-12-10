@@ -1,4 +1,9 @@
 import type { ReadingStyle, VoiceGender } from "../types";
+import {
+  normalizeTextForSpeech,
+  splitSentenceIntoBilingualRuns,
+  type BilingualRun,
+} from "../utils/speechText";
 
 export interface DeviceVoiceOption {
   voiceURI: string;
@@ -178,12 +183,66 @@ function resolveBestVoice(
   };
 }
 
+const EN_MALE_PATTERNS: RegExp[] = [
+  /\b(andrew|brian|guy|christopher|eric|roger|steffan|davis|tony|jason|daniel|alex|aaron|arthur|david|mark|george|ryan|male|man)\b/i,
+  /en[-_]us[-_]x[-_](iom|iob|tpd|sfg|iol)\b/i,
+];
+
+const EN_FEMALE_PATTERNS: RegExp[] = [
+  /\b(ava|emma|jenny|aria|michelle|ana|samantha|victoria|karen|moira|tessa|zira|hazel|susan|female|woman)\b/i,
+  /en[-_]us[-_]x[-_](tpc|tpf|iog)\b/i,
+];
+
+function resolveBestEnglishVoice(gender: VoiceGender): {
+  voice: SpeechSynthesisVoice | null;
+  isNativeGenderMatch: boolean;
+} {
+  if (!isBrowserSpeechSupported()) {
+    return { voice: null, isNativeGenderMatch: false };
+  }
+  const all = window.speechSynthesis.getVoices();
+  const enVoices = all.filter((v) => v.lang.toLowerCase().startsWith("en"));
+  if (enVoices.length === 0) {
+    return { voice: null, isNativeGenderMatch: false };
+  }
+
+  const scoreEn = (v: SpeechSynthesisVoice): number => {
+    const id = `${v.name} ${v.voiceURI}`.toLowerCase();
+    let score = 0;
+    if (v.lang.toLowerCase().startsWith("en-us")) score += 60;
+    if (id.includes("natural") || id.includes("neural") || id.includes("online")) score += 50;
+    if (id.includes("network") || id.includes("enhanced") || id.includes("premium")) score += 35;
+    const isMale = EN_MALE_PATTERNS.some((re) => re.test(id));
+    const isFemale = EN_FEMALE_PATTERNS.some((re) => re.test(id));
+    if (gender === "male") {
+      if (isMale) score += 120;
+      else if (isFemale) score -= 100;
+    } else {
+      if (isFemale) score += 120;
+      else if (isMale) score -= 100;
+    }
+    return score;
+  };
+
+  const ranked = [...enVoices].sort((a, b) => scoreEn(b) - scoreEn(a));
+  const chosen = ranked[0] ?? null;
+  if (!chosen) return { voice: null, isNativeGenderMatch: false };
+
+  const id = `${chosen.name} ${chosen.voiceURI}`;
+  const isNativeGenderMatch =
+    gender === "male"
+      ? EN_MALE_PATTERNS.some((re) => re.test(id))
+      : EN_FEMALE_PATTERNS.some((re) => re.test(id));
+
+  return { voice: chosen, isNativeGenderMatch };
+}
+
 /**
- * Cleans stray PDF punctuation so Vietnamese speech synthesis pronounces every syllable cleanly.
+ * Cleans stray PDF punctuation, URLs, spaced headings, and ALL-CAPS words
+ * so speech synthesis pronounces every Vietnamese & English word cleanly.
  */
 function normalizeTextForClearSpeech(text: string): string {
-  return text
-    .replace(/[•▪◦●■□]/g, " ")
+  return normalizeTextForSpeech(text)
     .replace(/\s*[—–]\s*/g, ", ")
     .replace(/([a-zA-ZÀ-ỹ])\s*:\s*/g, "$1, ")
     .replace(/\s+/g, " ")
@@ -272,86 +331,110 @@ export class DeviceSpeechSession {
       options.onSentenceChange?.(idx, this.sentences.length);
 
       const sentence = this.sentences[idx];
-      const utterance = new SpeechSynthesisUtterance(sentence);
-      utterance.lang = "vi-VN";
-
-      const { voice, isNativeGenderMatch } = resolveBestVoice(
-        options.gender,
-        options.preferredVoiceURI,
-      );
-      if (voice) {
-        utterance.voice = voice;
-      }
-
-      // Slightly steadier cadence for male narration so every Vietnamese tone & consonant is crisp
-      const styleRateFactor =
-        options.style === "calm" ? 0.93 : options.style === "warm" ? 0.97 : 1.0;
-      const genderClarityFactor = options.gender === "male" ? 0.94 : 1.0;
-
-      utterance.rate = Math.max(
-        0.55,
-        Math.min(2.0, options.rate * styleRateFactor * genderClarityFactor),
-      );
-      utterance.volume = Math.max(0, Math.min(1, options.volume));
-
-      if (options.gender === "male") {
-        if (isNativeGenderMatch) {
-          // Real native male voice (NamMinh / Google vid / vif): gentle warm baritone resonance
-          utterance.pitch = options.style === "calm" ? 0.90 : 0.93;
-        } else {
-          // Fallback when OS only has a single female/default Vietnamese voice:
-          // Deepen cleanly into warm baritone register while preserving clear Vietnamese articulation
-          utterance.pitch = options.style === "calm" ? 0.66 : 0.70;
-        }
-      } else {
-        if (isNativeGenderMatch) {
-          utterance.pitch = options.style === "warm" ? 1.03 : 1.0;
-        } else {
-          utterance.pitch = options.style === "warm" ? 1.08 : 1.05;
-        }
+      const runs: BilingualRun[] = splitSentenceIntoBilingualRuns(sentence);
+      if (runs.length === 0) {
+        speakNext(idx + 1);
+        return;
       }
 
       const sentenceBaseRatio = idx / this.sentences.length;
       const sentenceWeight = 1 / this.sentences.length;
-      const sentenceLen = Math.max(1, sentence.length);
 
-      utterance.onstart = () => {
+      const speakRun = (runIdx: number) => {
         if (!this.active || myRunId !== this.runId) return;
-        if (idx === (options.startSentenceIndex ?? 0)) {
-          options.onStart?.();
-        }
-        options.onProgress?.(sentenceBaseRatio);
-      };
-
-      utterance.onboundary = (event) => {
-        if (!this.active || myRunId !== this.runId) return;
-        if (typeof event.charIndex === "number") {
-          const inner = Math.min(1, event.charIndex / sentenceLen);
-          options.onProgress?.(sentenceBaseRatio + inner * sentenceWeight);
-        }
-      };
-
-      utterance.onend = () => {
-        if (!this.active || myRunId !== this.runId) return;
-        options.onProgress?.(sentenceBaseRatio + sentenceWeight);
-        const gapMs = pauseDurationForStyle(options.style, options.gender);
-        this.pauseTimer = window.setTimeout(() => {
-          speakNext(idx + 1);
-        }, gapMs);
-      };
-
-      utterance.onerror = (event) => {
-        if (!this.active || myRunId !== this.runId) return;
-        if (event.error === "canceled" || event.error === "interrupted") {
+        if (runIdx >= runs.length) {
+          options.onProgress?.(sentenceBaseRatio + sentenceWeight);
+          const gapMs = pauseDurationForStyle(options.style, options.gender);
+          this.pauseTimer = window.setTimeout(() => {
+            speakNext(idx + 1);
+          }, gapMs);
           return;
         }
-        this.active = false;
-        options.onError?.(
-          "Không thể phát giọng đọc trên thiết bị này. Vui lòng kiểm tra cài đặt âm thanh hoặc giọng nói tiếng Việt trên máy.",
+
+        const run = runs[runIdx];
+        const utterance = new SpeechSynthesisUtterance(run.text);
+        const isEnglishRun = run.lang === "en";
+        utterance.lang = isEnglishRun ? "en-US" : "vi-VN";
+
+        const { voice, isNativeGenderMatch } = isEnglishRun
+          ? resolveBestEnglishVoice(options.gender)
+          : resolveBestVoice(options.gender, options.preferredVoiceURI);
+
+        if (voice) {
+          utterance.voice = voice;
+        }
+
+        // Slightly steadier cadence for male narration so every tone & consonant is crisp
+        const styleRateFactor =
+          options.style === "calm" ? 0.93 : options.style === "warm" ? 0.97 : 1.0;
+        const genderClarityFactor = options.gender === "male" ? 0.94 : 1.0;
+
+        utterance.rate = Math.max(
+          0.55,
+          Math.min(2.0, options.rate * styleRateFactor * genderClarityFactor),
         );
+        utterance.volume = Math.max(0, Math.min(1, options.volume));
+
+        if (options.gender === "male") {
+          if (isNativeGenderMatch) {
+            utterance.pitch = options.style === "calm" ? 0.90 : 0.93;
+          } else {
+            utterance.pitch = options.style === "calm" ? 0.66 : 0.70;
+          }
+        } else {
+          if (isNativeGenderMatch) {
+            utterance.pitch = options.style === "warm" ? 1.03 : 1.0;
+          } else {
+            utterance.pitch = options.style === "warm" ? 1.08 : 1.05;
+          }
+        }
+
+        const runBaseRatio = sentenceBaseRatio + (runIdx / runs.length) * sentenceWeight;
+        const runWeight = sentenceWeight / runs.length;
+        const runLen = Math.max(1, run.text.length);
+
+        utterance.onstart = () => {
+          if (!this.active || myRunId !== this.runId) return;
+          if (idx === (options.startSentenceIndex ?? 0) && runIdx === 0) {
+            options.onStart?.();
+          }
+          options.onProgress?.(runBaseRatio);
+        };
+
+        utterance.onboundary = (event) => {
+          if (!this.active || myRunId !== this.runId) return;
+          if (typeof event.charIndex === "number") {
+            const inner = Math.min(1, event.charIndex / runLen);
+            options.onProgress?.(runBaseRatio + inner * runWeight);
+          }
+        };
+
+        utterance.onend = () => {
+          if (!this.active || myRunId !== this.runId) return;
+          if (runIdx + 1 < runs.length) {
+            this.pauseTimer = window.setTimeout(() => {
+              speakRun(runIdx + 1);
+            }, 25);
+          } else {
+            speakRun(runIdx + 1);
+          }
+        };
+
+        utterance.onerror = (event) => {
+          if (!this.active || myRunId !== this.runId) return;
+          if (event.error === "canceled" || event.error === "interrupted") {
+            return;
+          }
+          this.active = false;
+          options.onError?.(
+            "Không thể phát giọng đọc trên thiết bị này. Vui lòng kiểm tra cài đặt âm thanh hoặc giọng nói tiếng Việt trên máy.",
+          );
+        };
+
+        window.speechSynthesis.speak(utterance);
       };
 
-      window.speechSynthesis.speak(utterance);
+      speakRun(0);
     };
 
     window.speechSynthesis.cancel();

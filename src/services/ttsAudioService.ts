@@ -19,7 +19,7 @@ const audioUrlCache = new Map<string, string>();
 const inFlightRequests = new Map<string, Promise<string>>();
 
 function makeKey(text: string, voice: VoiceGender): string {
-  return `neural-v1::${voice}::${text.trim()}`;
+  return `neural-v2::${voice}::${text.trim()}`;
 }
 
 function storeCachedUrl(key: string, objectUrl: string): void {
@@ -84,7 +84,21 @@ export async function fetchNarrationAudioUrl(
       throw new TtsApiError(message, code);
     }
 
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.includes("audio/")) {
+      throw new TtsApiError(
+        "Máy chủ giọng đọc chưa phản hồi đúng định dạng âm thanh. Vui lòng thử lại hoặc triển khai lại bản cập nhật mới.",
+        "NEURAL_TTS_ERROR",
+      );
+    }
+
     const blob = await res.blob();
+    if (blob.size < 100) {
+      throw new TtsApiError(
+        "Dữ liệu âm thanh trả về bị trống. Vui lòng thử lại.",
+        "NEURAL_TTS_ERROR",
+      );
+    }
     void saveCachedAudioBlob(key, blob);
     const objectUrl = URL.createObjectURL(blob);
     storeCachedUrl(key, objectUrl);

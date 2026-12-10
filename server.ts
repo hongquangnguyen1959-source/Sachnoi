@@ -4,8 +4,8 @@ import type { Request, Response } from "express";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
-import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { GoogleGenAI } from "@google/genai";
+import { synthesizeNeuralSpeech, type VoiceGender } from "./lib/neuralTts.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,14 +13,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === "production";
 
-type VoiceGender = "female" | "male";
 type ReadingStyle = "natural" | "warm" | "calm";
-
-// Microsoft Edge Neural Vietnamese voices (free, zero API key, studio-grade natural audiobook voices)
-const NEURAL_VOICES: Record<VoiceGender, string> = {
-  male: "vi-VN-NamMinhNeural",
-  female: "vi-VN-HoaiMyNeural",
-};
 
 // Optional Gemini TTS client (preserved for /api/tts if needed)
 const ttsAi = new GoogleGenAI({
@@ -33,8 +26,8 @@ const ttsAi = new GoogleGenAI({
   },
 });
 
-// Bounded in-memory LRU cache for fast replays
-const MAX_CACHE_ENTRIES = 120;
+// Bounded in-memory LRU cache for legacy Gemini /api/tts route
+const MAX_CACHE_ENTRIES = 60;
 const audioCache = new Map<string, { buffer: Buffer; mimeType: string }>();
 
 function getCacheKey(provider: string, voice: VoiceGender, text: string): string {
@@ -60,115 +53,6 @@ function setInCache(key: string, buffer: Buffer, mimeType: string): void {
   audioCache.set(key, { buffer, mimeType });
 }
 
-function escapeXmlForSsml(input: string): string {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-function cleanTextForNeuralTts(raw: string): string {
-  return raw
-    .replace(/[•▪◦●■□]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-// Serialized synthesis queue + in-flight deduplication so Bing never sees concurrent sockets from this IP
-let synthQueueTail: Promise<unknown> = Promise.resolve();
-let lastSynthFinishedAt = 0;
-const inFlightServerSynth = new Map<string, Promise<Buffer>>();
-
-function enqueueSynthesis<T>(task: () => Promise<T>): Promise<T> {
-  const run = synthQueueTail.then(task, task);
-  synthQueueTail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
-}
-
-async function synthesizeNeuralEdge(
-  text: string,
-  voice: VoiceGender,
-  cacheKey: string,
-): Promise<Buffer> {
-  const existing = inFlightServerSynth.get(cacheKey);
-  if (existing) return existing;
-
-  const voiceName = NEURAL_VOICES[voice];
-  const escapedText = escapeXmlForSsml(text);
-  const formats = [
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-  ];
-
-  const promise = enqueueSynthesis(async () => {
-    const cachedNow = getFromCache(cacheKey);
-    if (cachedNow) return cachedNow.buffer;
-
-    // Polite 180ms spacing between consecutive Bing connections avoids transient socket resets
-    const sinceLast = Date.now() - lastSynthFinishedAt;
-    if (sinceLast < 180) {
-      await new Promise((r) => setTimeout(r, 180 - sinceLast));
-    }
-
-    let lastError: unknown;
-
-    for (let attempt = 0; attempt < formats.length; attempt++) {
-      const client = new MsEdgeTTS({
-        connectionTimeoutMs: 10000,
-        synthesisTimeoutMs: 22000,
-      });
-      try {
-        await client.setMetadata(voiceName, formats[attempt], {
-          voiceLocale: "vi-VN",
-        });
-        const { audioStream } = client.toStream(escapedText);
-        const chunks: Buffer[] = [];
-        for await (const chunk of audioStream) {
-          chunks.push(Buffer.from(chunk));
-        }
-        const buffer = Buffer.concat(chunks);
-        client.close();
-        if (buffer.length > 0) {
-          lastSynthFinishedAt = Date.now();
-          return buffer;
-        }
-        throw new Error("EMPTY_NEURAL_AUDIO");
-      } catch (err) {
-        lastError = err;
-        try {
-          client.close();
-        } catch {
-          // Ignore close error
-        }
-        if (attempt < formats.length - 1) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, 350 + attempt * 250),
-          );
-        }
-      }
-    }
-
-    lastSynthFinishedAt = Date.now();
-    throw lastError;
-  });
-
-  inFlightServerSynth.set(cacheKey, promise);
-  try {
-    return await promise;
-  } finally {
-    inFlightServerSynth.delete(cacheKey);
-  }
-}
-
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
@@ -177,19 +61,18 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Primary free, unlimited Neural TTS endpoint (vi-VN-NamMinhNeural & vi-VN-HoaiMyNeural)
+  // Primary free, unlimited Neural TTS endpoint (bilingual Vietnamese & English)
   app.post("/api/tts-neural", async (req: Request, res: Response) => {
     try {
       const rawText = typeof req.body?.text === "string" ? req.body.text : "";
-      const text = cleanTextForNeuralTts(rawText);
-      if (!text) {
+      if (!rawText.trim()) {
         res.status(400).json({
           code: "EMPTY_TEXT",
           error: "Nội dung văn bản cần đọc đang trống.",
         });
         return;
       }
-      if (text.length > 2600) {
+      if (rawText.length > 3000) {
         res.status(400).json({
           code: "TEXT_TOO_LONG",
           error: "Đoạn văn quá dài cho một lượt tổng hợp âm thanh.",
@@ -198,23 +81,27 @@ async function startServer() {
       }
 
       const voice: VoiceGender = req.body?.voice === "female" ? "female" : "male";
-      const cacheKey = getCacheKey("neural", voice, text);
-      const cached = getFromCache(cacheKey);
-      if (cached) {
-        res.setHeader("Content-Type", cached.mimeType);
-        res.setHeader("Cache-Control", "private, max-age=86400");
-        res.send(cached.buffer);
-        return;
-      }
+      const result = await synthesizeNeuralSpeech(rawText, voice);
 
-      const mp3Buffer = await synthesizeNeuralEdge(text, voice, cacheKey);
-      setInCache(cacheKey, mp3Buffer, "audio/mpeg");
-
-      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Content-Type", result.mimeType);
       res.setHeader("Cache-Control", "private, max-age=86400");
-      res.send(mp3Buffer);
+      res.send(result.buffer);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (message === "EMPTY_TEXT") {
+        res.status(400).json({
+          code: "EMPTY_TEXT",
+          error: "Nội dung văn bản cần đọc đang trống.",
+        });
+        return;
+      }
+      if (message === "TEXT_TOO_LONG") {
+        res.status(400).json({
+          code: "TEXT_TOO_LONG",
+          error: "Đoạn văn quá dài cho một lượt tổng hợp âm thanh.",
+        });
+        return;
+      }
       console.warn("[Neural TTS Error]", message.slice(0, 220));
       res.status(502).json({
         code: "NEURAL_TTS_ERROR",

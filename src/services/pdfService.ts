@@ -1,12 +1,14 @@
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { BookItem, BookSegment } from "../types";
+import { collapseSpacedLetters } from "../utils/speechText";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfTextItem {
   str: string;
   transform: number[];
+  width?: number;
   height?: number;
   hasEOL?: boolean;
 }
@@ -80,6 +82,8 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
   interface LineGroup {
     y: number;
     height: number;
+    endX: number;
+    hasPosition: boolean;
     text: string;
   }
 
@@ -89,21 +93,49 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
   for (const item of items) {
     const text = item.str;
     if (!text) continue;
+    const x = item.transform?.[4] ?? 0;
     const y = item.transform?.[5] ?? 0;
+    const width = typeof item.width === "number" ? item.width : 0;
     const height = Math.abs(item.height || item.transform?.[0] || 12);
+    const hasPos = Array.isArray(item.transform) && item.transform.length >= 6 && width > 0;
 
     if (!currentLine || Math.abs(currentLine.y - y) > Math.max(height * 0.55, 4)) {
       if (currentLine && currentLine.text.trim()) {
         lines.push(currentLine);
       }
-      currentLine = { y, height, text };
+      currentLine = {
+        y,
+        height,
+        endX: x + width,
+        hasPosition: hasPos,
+        text,
+      };
     } else {
-      const needsSpace =
+      const fontSize = Math.max(height, currentLine.height, 8);
+      const gap = x - currentLine.endX;
+      let separator = "";
+
+      if (
         currentLine.text.length > 0 &&
         !currentLine.text.endsWith(" ") &&
         !text.startsWith(" ") &&
-        !/^[,.;:!?)\]]/.test(text);
-      currentLine.text += (needsSpace ? " " : "") + text;
+        !/^[,.;:!?)\]]/.test(text)
+      ) {
+        if (currentLine.hasPosition && hasPos) {
+          // Only insert a space when the real horizontal gap exceeds normal letter-tracking
+          if (gap > fontSize * 0.22) {
+            separator = gap > fontSize * 0.58 ? "  " : " ";
+          }
+        } else {
+          separator = " ";
+        }
+      }
+
+      currentLine.text += separator + text;
+      if (hasPos) {
+        currentLine.endX = Math.max(currentLine.endX, x + width);
+        currentLine.hasPosition = true;
+      }
     }
   }
   if (currentLine && currentLine.text.trim()) {
@@ -126,8 +158,14 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
   let buffer = "";
   let prevLine: LineGroup | null = null;
 
+  const cleanExtractedText = (raw: string): string =>
+    collapseSpacedLetters(raw.replace(/[©®™]/g, ""))
+      .replace(/\s+([,.;:!?])/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim();
+
   const flushBuffer = () => {
-    const normalized = buffer.replace(/\s+/g, " ").trim();
+    const normalized = cleanExtractedText(buffer);
     // Skip standalone page numbers
     if (normalized && !/^\d{1,4}$/.test(normalized)) {
       paragraphs.push({
@@ -139,7 +177,7 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
   };
 
   for (const line of lines) {
-    const lineText = line.text.replace(/\s+/g, " ").trim();
+    const lineText = cleanExtractedText(line.text);
     if (!lineText) continue;
 
     // Skip isolated page headers/footers like "Trang 12" or bare numbers
@@ -250,6 +288,7 @@ export async function parsePdfFile(
         rawItems.push({
           str: item.str,
           transform: item.transform,
+          width: typeof item.width === "number" ? item.width : undefined,
           height: item.height,
           hasEOL: item.hasEOL,
         });
