@@ -307,13 +307,14 @@ export async function parsePdfFile(
         });
       } else {
         const chunks = splitParagraphIntoChunks(para.text, 420);
-        for (const chunk of chunks) {
+        for (let c = 0; c < chunks.length; c++) {
           segments.push({
             id: `${bookId}-seg-${segments.length}`,
             index: segments.length,
             pageNumber: pageNum,
-            text: chunk,
+            text: chunks[c],
             isHeading: false,
+            continuesPrevious: c > 0,
           });
         }
       }

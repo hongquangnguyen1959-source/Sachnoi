@@ -1,6 +1,8 @@
 import type { ReadingStyle, VoiceGender } from "../types";
 import {
+  detectSentenceEmotion,
   normalizeTextForSpeech,
+  shapeTextForExpressiveNarration,
   splitSentenceIntoBilingualRuns,
   type BilingualRun,
 } from "../utils/speechText";
@@ -242,8 +244,7 @@ function resolveBestEnglishVoice(gender: VoiceGender): {
  * so speech synthesis pronounces every Vietnamese & English word cleanly.
  */
 function normalizeTextForClearSpeech(text: string): string {
-  return normalizeTextForSpeech(text)
-    .replace(/\s*[—–]\s*/g, ", ")
+  return shapeTextForExpressiveNarration(normalizeTextForSpeech(text))
     .replace(/([a-zA-ZÀ-ỹ])\s*:\s*/g, "$1, ")
     .replace(/\s+/g, " ")
     .trim();
@@ -364,30 +365,62 @@ export class DeviceSpeechSession {
           utterance.voice = voice;
         }
 
+        // Per-sentence expressive storytelling cadence & emotional pitch inflection
+        const emotion = detectSentenceEmotion(sentence);
+        const emotionRateFactor =
+          emotion === "heading"
+            ? 0.90
+            : emotion === "reflective" || emotion === "quote"
+              ? 0.94
+              : emotion === "exclamation"
+                ? 1.03
+                : 1.0;
+        const emotionPitchDelta =
+          emotion === "question"
+            ? 0.06
+            : emotion === "exclamation"
+              ? 0.05
+              : emotion === "reflective" || emotion === "heading"
+                ? -0.04
+                : emotion === "quote"
+                  ? options.gender === "male"
+                    ? -0.02
+                    : 0.04
+                  : idx % 3 === 1
+                    ? 0.02
+                    : idx === this.sentences.length - 1 && this.sentences.length > 1
+                      ? -0.03
+                      : 0;
+
         // Slightly steadier cadence for male narration so every tone & consonant is crisp
         const styleRateFactor =
-          options.style === "calm" ? 0.93 : options.style === "warm" ? 0.97 : 1.0;
+          options.style === "calm" ? 0.91 : options.style === "warm" ? 0.96 : 1.0;
         const genderClarityFactor = options.gender === "male" ? 0.94 : 1.0;
 
         utterance.rate = Math.max(
           0.55,
-          Math.min(2.0, options.rate * styleRateFactor * genderClarityFactor),
+          Math.min(
+            2.0,
+            options.rate * styleRateFactor * genderClarityFactor * emotionRateFactor,
+          ),
         );
         utterance.volume = Math.max(0, Math.min(1, options.volume));
 
+        let basePitch: number;
         if (options.gender === "male") {
           if (isNativeGenderMatch) {
-            utterance.pitch = options.style === "calm" ? 0.90 : 0.93;
+            basePitch = options.style === "calm" ? 0.88 : options.style === "warm" ? 0.91 : 0.93;
           } else {
-            utterance.pitch = options.style === "calm" ? 0.66 : 0.70;
+            basePitch = options.style === "calm" ? 0.65 : 0.69;
           }
         } else {
           if (isNativeGenderMatch) {
-            utterance.pitch = options.style === "warm" ? 1.03 : 1.0;
+            basePitch = options.style === "calm" ? 0.96 : options.style === "warm" ? 1.01 : 1.0;
           } else {
-            utterance.pitch = options.style === "warm" ? 1.08 : 1.05;
+            basePitch = options.style === "warm" ? 1.06 : 1.04;
           }
         }
+        utterance.pitch = Math.max(0.5, Math.min(1.4, basePitch + emotionPitchDelta));
 
         const runBaseRatio = sentenceBaseRatio + (runIdx / runs.length) * sentenceWeight;
         const runWeight = sentenceWeight / runs.length;

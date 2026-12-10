@@ -138,7 +138,7 @@ export const SAMPLE_BOOKS: BookItem[] = [
   buildBook(
     "sample-nghe-thuat-tinh-lang",
     "Nghệ Thuật Của Sự Tĩnh Lặng",
-    "Văn Thanh Biên Tập",
+    "Sưu tầm",
     "/src/assets/images/cover_song_cham_1796920328035.jpg",
     [
       {

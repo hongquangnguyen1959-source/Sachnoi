@@ -11,7 +11,6 @@ const NAV_ITEMS: Array<{ id: AppTab; label: string }> = [
   { id: "library", label: "Thư viện" },
   { id: "reader", label: "Phòng đọc" },
   { id: "voices", label: "Giọng đọc" },
-  { id: "bookmarks", label: "Dấu trang" },
 ];
 
 export function TopBar({
@@ -21,20 +20,20 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 bg-[#F9F7F2]/95 backdrop-blur-sm border-b border-[#E4DDD0]">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-        {/* Zone 1: Single-element display wordmark */}
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
+        {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"
           onClick={() => onSelectTab("library")}
-          className="font-serif text-xl font-semibold tracking-tight text-[#1C1917] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1B4332]"
+          className="font-serif text-base sm:text-lg font-semibold tracking-tight text-[#1C1917] truncate min-w-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1B4332]"
         >
-          Văn Thanh
+          Sách Nói Free For Everyone
         </button>
 
-        {/* Zone 2: 4 clean single-line text nav links */}
+        {/* Zone 2: 3 clean single-line text nav links */}
         <nav
           aria-label="Điều hướng chính"
-          className="hidden md:flex items-center gap-7 text-sm font-medium"
+          className="hidden md:flex items-center gap-7 text-sm font-medium shrink-0"
         >
           {NAV_ITEMS.map((item) => {
             const isActive = activeTab === item.id;
@@ -61,23 +60,23 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: 1 primary CTA */}
+        {/* Zone 3: Primary CTA */}
         <div className="flex items-center shrink-0">
           <button
             type="button"
             onClick={onTriggerUpload}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-[#F9F7F2] bg-[#1B4332] hover:bg-[#143326] rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#F9F7F2] bg-[#1B4332] hover:bg-[#143326] rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
           >
-            <Upload className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
             <span>Nhập sách PDF</span>
           </button>
         </div>
       </div>
 
-      {/* Mobile clean text tab bar (compact single row) */}
+      {/* Mobile compact 3-tab row */}
       <nav
         aria-label="Điều hướng di động"
-        className="md:hidden border-t border-[#E4DDD0] px-4 flex items-center justify-between gap-2 h-11 overflow-x-auto"
+        className="md:hidden border-t border-[#E4DDD0] px-4 grid grid-cols-3 h-10"
       >
         {NAV_ITEMS.map((item) => {
           const isActive = activeTab === item.id;
@@ -86,7 +85,7 @@ export function TopBar({
               key={item.id}
               type="button"
               onClick={() => onSelectTab(item.id)}
-              className={`px-2 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors cursor-pointer ${
+              className={`text-xs font-medium whitespace-nowrap border-b-2 transition-colors cursor-pointer ${
                 isActive
                   ? "border-[#1B4332] text-[#1B4332]"
                   : "border-transparent text-[#57534E]"

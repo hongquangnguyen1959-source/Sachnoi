@@ -81,7 +81,11 @@ async function startServer() {
       }
 
       const voice: VoiceGender = req.body?.voice === "female" ? "female" : "male";
-      const result = await synthesizeNeuralSpeech(rawText, voice);
+      const rawStyle = req.body?.style;
+      const style: ReadingStyle =
+        rawStyle === "natural" || rawStyle === "calm" ? rawStyle : "warm";
+      const isHeading = req.body?.isHeading === true;
+      const result = await synthesizeNeuralSpeech(rawText, voice, style, isHeading);
 
       res.setHeader("Content-Type", result.mimeType);
       res.setHeader("Cache-Control", "private, max-age=86400");
@@ -217,7 +221,7 @@ async function startServer() {
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Văn Thanh server listening on http://localhost:${PORT}`);
+    console.log(`Sách Nói Free For Everyone server listening on http://localhost:${PORT}`);
   });
 }
 

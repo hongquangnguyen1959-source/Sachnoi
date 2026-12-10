@@ -3,7 +3,6 @@ import type { ChangeEvent } from "react";
 import type {
   AppTab,
   BookItem,
-  BookmarkItem,
   ReaderPreferences,
   ReadingStyle,
   VoiceEngine,
@@ -11,13 +10,10 @@ import type {
 } from "./types";
 import { SAMPLE_BOOKS } from "./data/sampleBooks";
 import {
-  deleteBookmark,
   deleteSavedBook,
-  loadBookmarks,
   loadPreferences,
   loadSavedBooks,
   saveBook,
-  saveBookmark,
   savePreferences,
 } from "./services/storageService";
 import { parsePdfFile } from "./services/pdfService";
@@ -26,7 +22,6 @@ import { TopBar } from "./components/TopBar";
 import { LibraryView } from "./components/LibraryView";
 import { ReaderView } from "./components/ReaderView";
 import { VoicesView } from "./components/VoicesView";
-import { BookmarksView } from "./components/BookmarksView";
 import { AudioPlayerBar } from "./components/AudioPlayerBar";
 
 export default function App() {
@@ -35,7 +30,6 @@ export default function App() {
   const [activeBookId, setActiveBookId] = useState<string | null>(
     SAMPLE_BOOKS[0]?.id ?? null,
   );
-  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [prefs, setPrefs] = useState<ReaderPreferences>(() => loadPreferences());
 
   const [isImporting, setIsImporting] = useState(false);
@@ -51,41 +45,32 @@ export default function App() {
     segmentIndex: number;
   } | null>(null);
 
-  // Hydrate imported books & saved progress/bookmarks from IndexedDB
   useEffect(() => {
     let mounted = true;
-    Promise.all([loadSavedBooks(), loadBookmarks()]).then(
-      ([savedBooks, savedBookmarks]) => {
-        if (!mounted) return;
-
-        const savedMap = new Map(savedBooks.map((b) => [b.id, b]));
-        const mergedSamples = SAMPLE_BOOKS.map((sample) => {
-          const saved = savedMap.get(sample.id);
-          return saved
-            ? { ...sample, lastSegmentIndex: saved.lastSegmentIndex }
-            : sample;
-        });
-        const importedBooks = savedBooks.filter((b) => !b.isSample);
-        setBooks([...importedBooks, ...mergedSamples]);
-        setBookmarks(savedBookmarks);
-      },
-    );
+    loadSavedBooks().then((savedBooks) => {
+      if (!mounted) return;
+      const savedMap = new Map(savedBooks.map((b) => [b.id, b]));
+      const mergedSamples = SAMPLE_BOOKS.map((sample) => {
+        const saved = savedMap.get(sample.id);
+        return saved
+          ? { ...sample, lastSegmentIndex: saved.lastSegmentIndex }
+          : sample;
+      });
+      const importedBooks = savedBooks.filter((b) => !b.isSample);
+      setBooks([...importedBooks, ...mergedSamples]);
+    });
     return () => {
       mounted = false;
     };
   }, []);
 
-  // Persist user preferences cleanly
-  const updatePrefs = useCallback(
-    (patch: Partial<ReaderPreferences>) => {
-      setPrefs((prev) => {
-        const next = { ...prev, ...patch };
-        savePreferences(next);
-        return next;
-      });
-    },
-    [],
-  );
+  const updatePrefs = useCallback((patch: Partial<ReaderPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? null,
@@ -118,7 +103,6 @@ export default function App() {
     onSegmentProgress: handleSegmentProgress,
   });
 
-  // Execute deferred play when switching books or jumping from a bookmark
   useEffect(() => {
     const target = pendingPlayTargetRef.current;
     if (target && activeBook && activeBook.id === target.bookId) {
@@ -127,7 +111,6 @@ export default function App() {
     }
   }, [activeBook, player]);
 
-  // Global keyboard shortcuts (Space to play/pause when not focused in a form field)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -136,6 +119,7 @@ export default function App() {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "BUTTON" ||
+          target.tagName === "SELECT" ||
           target.isContentEditable)
       ) {
         return;
@@ -159,7 +143,7 @@ export default function App() {
       file.type !== "application/pdf" &&
       !file.name.toLowerCase().endsWith(".pdf")
     ) {
-      setImportError("Vui lòng chọn tệp có định dạng .pdf hợp lệ.");
+      setImportError("Vui lòng chọn tệp .pdf hợp lệ.");
       setActiveTab("library");
       return;
     }
@@ -180,9 +164,7 @@ export default function App() {
       setActiveTab("reader");
     } catch (err) {
       setImportError(
-        err instanceof Error
-          ? err.message
-          : "Không thể đọc tệp PDF này. Vui lòng thử một tệp khác.",
+        err instanceof Error ? err.message : "Không thể đọc tệp PDF này.",
       );
     } finally {
       setIsImporting(false);
@@ -239,58 +221,6 @@ export default function App() {
     [activeBookId, player],
   );
 
-  const handleToggleBookmark = useCallback(
-    (segmentIndex: number) => {
-      if (!activeBook) return;
-      const seg = activeBook.segments[segmentIndex];
-      if (!seg) return;
-
-      const existing = bookmarks.find(
-        (b) => b.bookId === activeBook.id && b.segmentIndex === segmentIndex,
-      );
-
-      if (existing) {
-        void deleteBookmark(existing.id);
-        setBookmarks((prev) => prev.filter((b) => b.id !== existing.id));
-      } else {
-        const newItem: BookmarkItem = {
-          id: `bm-${activeBook.id}-${segmentIndex}`,
-          bookId: activeBook.id,
-          bookTitle: activeBook.title,
-          segmentIndex,
-          pageNumber: seg.pageNumber,
-          excerpt: seg.text,
-          createdAt: Date.now(),
-        };
-        void saveBookmark(newItem);
-        setBookmarks((prev) => [newItem, ...prev]);
-      }
-    },
-    [activeBook, bookmarks],
-  );
-
-  const handleDeleteBookmark = useCallback((bookmarkId: string) => {
-    void deleteBookmark(bookmarkId);
-    setBookmarks((prev) => prev.filter((b) => b.id !== bookmarkId));
-  }, []);
-
-  const handleJumpToBookmark = useCallback(
-    (bookId: string, segmentIndex: number) => {
-      const targetBook = books.find((b) => b.id === bookId);
-      if (!targetBook) return;
-
-      if (activeBookId === bookId) {
-        setActiveTab("reader");
-        player.playSegment(segmentIndex);
-      } else {
-        pendingPlayTargetRef.current = { bookId, segmentIndex };
-        setActiveBookId(bookId);
-        setActiveTab("reader");
-      }
-    },
-    [books, activeBookId, player],
-  );
-
   const handleChangeEngine = useCallback(
     (engine: VoiceEngine) => updatePrefs({ engine }),
     [updatePrefs],
@@ -334,7 +264,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F9F7F2] text-[#1C1917]">
-      {/* Hidden native PDF file input */}
       <input
         ref={fileInputRef}
         type="file"
@@ -350,13 +279,12 @@ export default function App() {
         onTriggerUpload={handleTriggerFilePicker}
       />
 
-      <main className={`flex-1 ${activeBook ? "pb-32" : "pb-16"}`}>
+      <main className={`flex-1 ${activeBook ? "pb-36 sm:pb-28" : "pb-12"}`}>
         {activeTab === "library" && (
           <LibraryView
             books={books}
             activeBookId={activeBookId}
             isPlaying={player.isPlaying}
-            voice={prefs.voice}
             isImporting={isImporting}
             importProgress={importProgress}
             importError={importError}
@@ -377,22 +305,10 @@ export default function App() {
             engine={prefs.engine}
             voice={prefs.voice}
             style={prefs.style}
-            playbackRate={prefs.playbackRate}
             fontSize={prefs.fontSize}
-            sleepRemainingSec={player.sleepRemainingSec}
-            auditioningVoice={player.auditioningVoice}
-            bookmarks={bookmarks}
             onPlaySegment={player.playSegment}
             onTogglePlay={player.togglePlayPause}
-            onChangeEngine={handleChangeEngine}
-            onChangeVoice={handleChangeVoice}
-            onChangeStyle={handleChangeStyle}
-            onChangeSpeed={handleChangeSpeed}
             onChangeFontSize={handleChangeFontSize}
-            onSetSleepMinutes={player.setSleepMinutes}
-            onToggleBookmark={handleToggleBookmark}
-            onAuditionVoice={(v, s, text) => void player.auditionVoice(v, s, text)}
-            onStopAudition={player.stopAudition}
             onBackToLibrary={() => setActiveTab("library")}
           />
         )}
@@ -403,6 +319,7 @@ export default function App() {
             voice={prefs.voice}
             style={prefs.style}
             playbackRate={prefs.playbackRate}
+            sleepRemainingSec={player.sleepRemainingSec}
             auditioningVoice={player.auditioningVoice}
             deviceFemaleVoiceURI={prefs.deviceFemaleVoiceURI}
             deviceMaleVoiceURI={prefs.deviceMaleVoiceURI}
@@ -410,27 +327,20 @@ export default function App() {
             onChangeVoice={handleChangeVoice}
             onChangeStyle={handleChangeStyle}
             onChangeSpeed={handleChangeSpeed}
+            onSetSleepMinutes={player.setSleepMinutes}
             onChangeDeviceVoiceURI={handleChangeDeviceVoiceURI}
             onAuditionVoice={player.auditionVoice}
             onStopAudition={player.stopAudition}
           />
         )}
-
-        {activeTab === "bookmarks" && (
-          <BookmarksView
-            bookmarks={bookmarks}
-            onJumpToBookmark={handleJumpToBookmark}
-            onDeleteBookmark={handleDeleteBookmark}
-          />
-        )}
       </main>
 
       <footer
-        className={`border-t border-[#E4DDD0] py-6 text-center text-xs text-[#78716C] ${
-          activeBook ? "mb-20 sm:mb-22" : ""
+        className={`border-t border-[#E4DDD0] py-4 text-center text-xs text-[#78716C] ${
+          activeBook ? "mb-28 sm:mb-20" : ""
         }`}
       >
-        <p>Văn Thanh · Phòng đọc sách nói PDF</p>
+        <p>Sách Nói Free For Everyone</p>
       </footer>
 
       <AudioPlayerBar

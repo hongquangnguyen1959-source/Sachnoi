@@ -73,7 +73,11 @@ export default async function handler(
     }
 
     const voice: VoiceGender = body.voice === "female" ? "female" : "male";
-    const result = await synthesizeNeuralSpeech(rawText, voice);
+    const rawStyle = body.style;
+    const style =
+      rawStyle === "natural" || rawStyle === "calm" ? rawStyle : "warm";
+    const isHeading = body.isHeading === true;
+    const result = await synthesizeNeuralSpeech(rawText, voice, style, isHeading);
 
     res.statusCode = 200;
     res.setHeader("Content-Type", result.mimeType);

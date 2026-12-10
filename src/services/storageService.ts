@@ -6,13 +6,13 @@ const STORE_BOOKS = "books";
 const STORE_PDFS = "pdfs";
 const STORE_BOOKMARKS = "bookmarks";
 const STORE_AUDIO_CACHE = "audio_cache";
-const PREFS_KEY = "van_thanh_reader_prefs_v4";
-const LEGACY_PREFS_KEY = "van_thanh_reader_prefs_v3";
+const PREFS_KEY = "van_thanh_reader_prefs_v5";
+const LEGACY_PREFS_KEY = "van_thanh_reader_prefs_v4";
 
 export const DEFAULT_PREFERENCES: ReaderPreferences = {
   engine: "neural",
   voice: "male",
-  style: "natural",
+  style: "warm",
   playbackRate: 1.0,
   volume: 1.0,
   fontSize: "md",
@@ -187,13 +187,13 @@ export function loadPreferences(): ReaderPreferences {
     if (!raw && !legacyRaw) return DEFAULT_PREFERENCES;
     const parsed = JSON.parse((raw ?? legacyRaw)!) as Partial<ReaderPreferences>;
     return {
-      // Restore Neural engine once when migrating from v3 (in case user was forced into offline mode on Vercel)
       engine: raw && parsed.engine === "device" ? "device" : "neural",
       voice: parsed.voice === "female" ? "female" : "male",
+      // Upgrade legacy preferences once to expressive "warm" (Truyền cảm) storytelling
       style:
-        parsed.style === "warm" || parsed.style === "calm"
+        raw && (parsed.style === "natural" || parsed.style === "calm")
           ? parsed.style
-          : "natural",
+          : "warm",
       playbackRate:
         typeof parsed.playbackRate === "number" &&
         parsed.playbackRate >= 0.6 &&

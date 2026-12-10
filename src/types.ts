@@ -4,7 +4,7 @@ export type VoiceEngine = "neural" | "device";
 
 export type ReadingStyle = "natural" | "warm" | "calm";
 
-export type AppTab = "library" | "reader" | "voices" | "bookmarks";
+export type AppTab = "library" | "reader" | "voices";
 
 export interface VoiceProfile {
   id: VoiceGender;
@@ -22,6 +22,7 @@ export interface BookSegment {
   pageNumber: number;
   text: string;
   isHeading?: boolean;
+  continuesPrevious?: boolean;
 }
 
 export interface BookItem {

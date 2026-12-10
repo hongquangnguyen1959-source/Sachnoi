@@ -594,9 +594,54 @@ export function splitSentenceIntoBilingualRuns(sentence: string): BilingualRun[]
 }
 
 /**
- * Splits a multi-sentence paragraph into language-homogeneous runs at sentence boundaries
- * (so a pure-English sentence inside a Vietnamese paragraph uses the English Neural voice,
- * while Vietnamese sentences stay smoothly in Nam Minh / Hoài My without mid-sentence jumps).
+ * Splits normalized text into Vietnamese and English runs for Neural TTS so embedded
+ * English phrases (e.g., "Dale Carnegie", "First News", "How to win friends and influence people")
+ * are spoken by the native English neural voice while Vietnamese prose stays in Nam Minh / Hoài My.
+ * Keeps single short acronyms (e.g., "PDF", "AI", "CEO") inside Vietnamese to avoid needless splits.
+ */
+export function splitNeuralBilingualRuns(rawText: string): BilingualRun[] {
+  const normalized = normalizeTextForSpeech(rawText);
+  if (!normalized) return [];
+
+  if (isPredominantlyEnglish(normalized)) {
+    return [{ text: normalized, lang: "en" }];
+  }
+
+  const rawRuns = splitSentenceIntoBilingualRuns(normalized);
+  if (rawRuns.length <= 1) return rawRuns;
+
+  // Decide which English runs are substantial enough to deserve native English neural voice
+  const refined: BilingualRun[] = [];
+  for (const run of rawRuns) {
+    let lang = run.lang;
+    if (lang === "en") {
+      const words = run.text
+        .split(/\s+/)
+        .map((w) => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ""))
+        .filter(Boolean);
+
+      // Keep single short acronyms or tiny 1-3 letter stray tokens inside Vietnamese flow
+      if (words.length === 1) {
+        const w = words[0];
+        if (w.length <= 3 || KEEP_ACRONYMS.has(w)) {
+          lang = "vi";
+        }
+      }
+    }
+
+    const last = refined[refined.length - 1];
+    if (last && last.lang === lang) {
+      last.text += ` ${run.text}`;
+    } else {
+      refined.push({ text: run.text, lang });
+    }
+  }
+
+  return refined.length > 0 ? refined : [{ text: normalized, lang: "vi" }];
+}
+
+/**
+ * Splits a multi-sentence paragraph into language-homogeneous runs at sentence boundaries.
  */
 export function splitParagraphBySentenceLanguage(text: string): BilingualRun[] {
   const normalized = normalizeTextForSpeech(text);
@@ -622,4 +667,251 @@ export function splitParagraphBySentenceLanguage(text: string): BilingualRun[] {
   }
 
   return runs.length > 0 ? runs : [{ text: normalized, lang: "vi" }];
+}
+
+export type ExpressiveStyle = "natural" | "warm" | "calm";
+export type SentenceEmotion =
+  | "heading"
+  | "question"
+  | "exclamation"
+  | "quote"
+  | "reflective"
+  | "neutral";
+
+const VIETNAMESE_TRANSITION_OPENERS_RE =
+  /(^|[.!?…]\s+)(Tuy nhiên|Thế nhưng|Nhưng mà|Thật vậy|Thật ra|Thực ra|Bởi vì|Vì vậy|Cho nên|Do đó|Nói cách khác|Đặc biệt|Quan trọng hơn|Đáng chú ý|Cuối cùng|Đầu tiên|Trước hết|Ngoài ra|Hơn nữa|Thế rồi|Bỗng nhiên|Đột nhiên|Dần dần|Quả thật|Dĩ nhiên|Tất nhiên|Hóa ra|Trái lại|Ngược lại)\s+(?!,|;|:)/gu;
+
+const EMOTIONAL_VI_KEYWORDS_RE =
+  /\b(diệu kỳ|kỳ diệu|hạnh phúc|trái tim|tâm hồn|yêu thương|kỷ niệm|ước mơ|hy vọng|lặng lẽ|thầm lặng|sâu sắc|ấm áp|tuyệt vời|ngỡ ngàng|bất ngờ|xúc động|ngọt ngào|cô đơn|nỗi buồn|niềm vui|lòng người|cuộc đời|mãi mãi|thương nhớ|bình yên|tĩnh lặng|vĩnh cửu|chân thành)\b/iu;
+
+/**
+ * Adds subtle human audiobook breathing pauses and phrasing rhythm so Neural TTS
+ * reads with natural Vietnamese storytelling cadence instead of breathless monotony.
+ */
+export function shapeTextForExpressiveNarration(normalized: string): string {
+  if (!normalized) return "";
+
+  let text = normalized
+    // Turn parenthetical dashes into soft breathing pauses
+    .replace(/\s+[—–-]\s+/g, ", ")
+    // Add gentle breath before quoted speech after reporting verbs
+    .replace(
+      /(nói|bảo|hỏi|đáp|kể|viết|nhấn mạnh|chia sẻ|nhắn nhủ|khuyên)\s*:\s*([“"'])/giu,
+      "$1, $2",
+    )
+    // Add natural storyteller pause after rhetorical Vietnamese openers
+    .replace(VIETNAMESE_TRANSITION_OPENERS_RE, "$1$2, ")
+    // Soften semicolons into gentle breath pauses
+    .replace(/\s*;\s*/g, ", ");
+
+  // Prevent breathless 20+ word Vietnamese clauses by inserting a subtle breath comma before mid-clause conjunctions
+  const sentences = text.match(/[^.!?…]+[.!?…]+(?:\s+|$)|[^.!?…]+$/g) || [text];
+  const breathedSentences = sentences.map((sent) => {
+    const trimmed = sent.trim();
+    const clauses = trimmed.split(/,\s*/);
+    const refinedClauses = clauses.map((clause) => {
+      const words = clause.split(/\s+/).filter(Boolean);
+      if (words.length < 18) return clause;
+      // Find a natural conjunction near the middle of a long breathless clause
+      return clause.replace(
+        /^((?:\S+\s+){8,15})(nhưng|mà|bởi vì|trong khi|khiến|để rồi|như thể|tuy rằng|mặc dù|cho đến khi)\s+/iu,
+        "$1, $2 ",
+      );
+    });
+    return refinedClauses.join(", ");
+  });
+
+  return breathedSentences
+    .join(" ")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function detectSentenceEmotion(
+  sentence: string,
+  isHeading?: boolean,
+): SentenceEmotion {
+  const s = sentence.trim();
+  if (isHeading) return "heading";
+  if (
+    s.length <= 75 &&
+    /^(chương|phần|mục|lời nói đầu|lời mở đầu|lời tựa|chapter|part)\b/i.test(s) &&
+    !/[.!?]$/.test(s)
+  ) {
+    return "heading";
+  }
+  if (/\?["”'’)]*$/.test(s)) return "question";
+  if (/!["”'’)]*$/.test(s)) return "exclamation";
+  if (/^[“"']/.test(s) || /[“"][^“”"]{12,}[”"]/.test(s)) return "quote";
+  if (/[…]|\.{3}/.test(s) || EMOTIONAL_VI_KEYWORDS_RE.test(s)) return "reflective";
+  return "neutral";
+}
+
+export interface ExpressiveNeuralRun {
+  text: string;
+  lang: "vi" | "en";
+  rate: string;
+  pitch: string;
+  volume: string;
+  endsSentence: boolean;
+}
+
+function clampInt(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function formatSignedPercent(n: number): string {
+  const v = clampInt(n, -22, 22);
+  return `${v >= 0 ? "+" : ""}${v}%`;
+}
+
+function formatSignedHz(n: number): string {
+  const v = clampInt(n, -10, 10);
+  return `${v >= 0 ? "+" : ""}${v}Hz`;
+}
+
+/**
+ * Plans expressive, human-like per-sentence prosody (rate, pitch, volume) combined with
+ * accurate Vietnamese/English bilingual switching.
+ */
+export function buildExpressiveNeuralRuns(
+  rawText: string,
+  voice: "male" | "female",
+  style: ExpressiveStyle = "warm",
+  isHeading = false,
+): ExpressiveNeuralRun[] {
+  const normalized = normalizeTextForSpeech(rawText);
+  if (!normalized) return [];
+
+  const shaped = shapeTextForExpressiveNarration(normalized);
+
+  // Base vocal timbre & storytelling tempo by chosen reading style and voice gender
+  let baseRate = -5;
+  let basePitch = voice === "male" ? -3 : -2;
+  let baseVolume = 2;
+
+  if (style === "natural") {
+    baseRate = -2;
+    basePitch = voice === "male" ? -2 : -1;
+    baseVolume = 0;
+  } else if (style === "calm") {
+    baseRate = -11;
+    basePitch = voice === "male" ? -5 : -4;
+    baseVolume = -3;
+  }
+
+  // Split into individual sentences so each sentence gets authentic emotional inflection
+  const rawSentences =
+    shaped.match(/[^.!?…]+[.!?…]+(?:\s+|$)|[^.!?…]+$/g) || [shaped];
+  const sentences = rawSentences.map((s) => s.trim()).filter(Boolean);
+
+  const runs: ExpressiveNeuralRun[] = [];
+
+  for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+    const sentence = sentences[sIdx];
+    const emotion = detectSentenceEmotion(
+      sentence,
+      isHeading && sIdx === 0 && sentences.length === 1,
+    );
+
+    // Subtle emotional inflection deltas on top of base storytelling profile
+    let rateDelta = 0;
+    let pitchDelta = 0;
+    let volDelta = 0;
+
+    switch (emotion) {
+      case "heading":
+        rateDelta = -7;
+        pitchDelta = -2;
+        volDelta = 3;
+        break;
+      case "question":
+        rateDelta = -2;
+        pitchDelta = 3;
+        volDelta = 1;
+        break;
+      case "exclamation":
+        rateDelta = 2;
+        pitchDelta = 3;
+        volDelta = 5;
+        break;
+      case "quote":
+        rateDelta = -4;
+        pitchDelta = voice === "male" ? -1 : 2;
+        volDelta = 1;
+        break;
+      case "reflective":
+        rateDelta = -5;
+        pitchDelta = -2;
+        volDelta = -1;
+        break;
+      case "neutral": {
+        // Keep consecutive neutral declarative sentences flowing smoothly in one natural breath
+        // while giving the closing sentence of a long paragraph a gentle settling cadence only if needed
+        const isLastSentence = sIdx === sentences.length - 1 && sentences.length >= 3;
+        if (isLastSentence) {
+          rateDelta = -3;
+          pitchDelta = -2;
+        }
+        break;
+      }
+    }
+
+    const bilingualParts = splitNeuralBilingualRuns(sentence);
+    for (let pIdx = 0; pIdx < bilingualParts.length; pIdx++) {
+      const part = bilingualParts[pIdx];
+      const isLastPartOfSentence = pIdx === bilingualParts.length - 1;
+      // English voices sound best with slightly gentler pitch shift than Vietnamese voices
+      const langPitchScale = part.lang === "en" ? 0.7 : 1.0;
+
+      const rate = formatSignedPercent(baseRate + rateDelta);
+      const pitch = formatSignedHz((basePitch + pitchDelta) * langPitchScale);
+      const volume = formatSignedPercent(baseVolume + volDelta);
+
+      const prev = runs[runs.length - 1];
+      // Merge consecutive runs when language AND prosody match to keep synthesis fast and smooth
+      if (
+        prev &&
+        prev.lang === part.lang &&
+        prev.rate === rate &&
+        prev.pitch === pitch &&
+        prev.volume === volume &&
+        prev.text.length + part.text.length < 360
+      ) {
+        prev.text += ` ${part.text}`;
+        prev.endsSentence = isLastPartOfSentence;
+      } else {
+        runs.push({
+          text: part.text,
+          lang: part.lang,
+          rate,
+          pitch,
+          volume,
+          endsSentence: isLastPartOfSentence,
+        });
+      }
+    }
+  }
+
+  // Bound total runs per paragraph to max 4 so synthesis stays fast and well inside Vercel's timeout
+  while (runs.length > 4) {
+    let mergeIdx = -1;
+    for (let i = 0; i < runs.length - 1; i++) {
+      if (runs[i].lang === runs[i + 1].lang) {
+        mergeIdx = i;
+        break;
+      }
+    }
+    if (mergeIdx === -1) break;
+    runs[mergeIdx] = {
+      ...runs[mergeIdx],
+      text: `${runs[mergeIdx].text} ${runs[mergeIdx + 1].text}`,
+      endsSentence: runs[mergeIdx + 1].endsSentence,
+    };
+    runs.splice(mergeIdx + 1, 1);
+  }
+
+  return runs;
 }

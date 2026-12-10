@@ -1,4 +1,4 @@
-import type { VoiceGender } from "../types";
+import type { ReadingStyle, VoiceGender } from "../types";
 import {
   loadCachedAudioBlob,
   saveCachedAudioBlob,
@@ -14,12 +14,17 @@ export class TtsApiError extends Error {
   }
 }
 
-const MAX_CLIENT_CACHE = 100;
+const MAX_CLIENT_CACHE = 160;
 const audioUrlCache = new Map<string, string>();
 const inFlightRequests = new Map<string, Promise<string>>();
 
-function makeKey(text: string, voice: VoiceGender): string {
-  return `neural-v2::${voice}::${text.trim()}`;
+function makeKey(
+  text: string,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  isHeading = false,
+): string {
+  return `neural-v4::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
 }
 
 function storeCachedUrl(key: string, objectUrl: string): void {
@@ -34,18 +39,39 @@ function storeCachedUrl(key: string, objectUrl: string): void {
   audioUrlCache.set(key, objectUrl);
 }
 
+/**
+ * Synchronous in-memory cache lookup so preloaded paragraphs play with 0ms delay
+ * and never flash a loading spinner.
+ */
+export function getCachedNarrationUrlSync(
+  text: string,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  isHeading = false,
+): string | null {
+  const key = makeKey(text, voice, style, isHeading);
+  const hit = audioUrlCache.get(key);
+  if (!hit) return null;
+  audioUrlCache.delete(key);
+  audioUrlCache.set(key, hit);
+  return hit;
+}
+
 export async function fetchNarrationAudioUrl(
   text: string,
   voice: VoiceGender,
-  signal?: AbortSignal,
+  style: ReadingStyle = "warm",
+  options?: {
+    isHeading?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<string> {
-  const key = makeKey(text, voice);
+  const isHeading = options?.isHeading ?? false;
+  const key = makeKey(text, voice, style, isHeading);
 
   // 1. Fast in-memory URL hit
-  const cachedUrl = audioUrlCache.get(key);
+  const cachedUrl = getCachedNarrationUrlSync(text, voice, style, isHeading);
   if (cachedUrl) {
-    audioUrlCache.delete(key);
-    audioUrlCache.set(key, cachedUrl);
     return cachedUrl;
   }
 
@@ -67,8 +93,8 @@ export async function fetchNarrationAudioUrl(
     const res = await fetch("/api/tts-neural", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice }),
-      signal,
+      body: JSON.stringify({ text, voice, style, isHeading }),
+      signal: options?.signal,
     });
 
     if (!res.ok) {
@@ -114,20 +140,51 @@ export async function fetchNarrationAudioUrl(
   }
 }
 
-export function prefetchNarrationAudio(text: string, voice: VoiceGender): void {
-  const key = makeKey(text, voice);
-  if (audioUrlCache.has(key) || inFlightRequests.has(key)) return;
-  fetchNarrationAudioUrl(text, voice).catch(() => {
-    // Silent prefetch failure; will retry cleanly on demand
-  });
+/**
+ * Sequentially prefetches upcoming segments one-by-one so the server queue stays healthy
+ * while always keeping 3 segments pre-buffered ahead of playback.
+ */
+export async function prefetchNarrationQueue(
+  items: Array<{ index: number; text: string; isHeading?: boolean }>,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  options?: {
+    signal?: AbortSignal;
+    onItemReady?: (index: number, url: string) => void;
+  },
+): Promise<void> {
+  for (const item of items) {
+    if (options?.signal?.aborted) return;
+    try {
+      const existing = getCachedNarrationUrlSync(
+        item.text,
+        voice,
+        style,
+        item.isHeading,
+      );
+      if (existing) {
+        options?.onItemReady?.(item.index, existing);
+        continue;
+      }
+      const url = await fetchNarrationAudioUrl(item.text, voice, style, {
+        isHeading: item.isHeading,
+      });
+      if (options?.signal?.aborted) return;
+      options?.onItemReady?.(item.index, url);
+    } catch {
+      // Silent prefetch failure; active playback will retry cleanly on demand
+    }
+  }
 }
 
 export async function downloadSegmentAudio(
   text: string,
   voice: VoiceGender,
+  style: ReadingStyle,
   fileName: string,
+  isHeading = false,
 ): Promise<void> {
-  const url = await fetchNarrationAudioUrl(text, voice);
+  const url = await fetchNarrationAudioUrl(text, voice, style, { isHeading });
   const link = document.createElement("a");
   link.href = url;
   link.download = `${fileName}.mp3`;

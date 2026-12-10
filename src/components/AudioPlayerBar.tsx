@@ -140,154 +140,174 @@ export function AudioPlayerBar({
           />
         </div>
 
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-4">
-          {/* Left: Active book info */}
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 sm:py-3">
+          {/* Mobile top info strip: full book title + unclipped page counter */}
           <button
             type="button"
             onClick={onOpenReader}
-            className="flex items-center gap-3 min-w-0 max-w-[38%] sm:max-w-[280px] text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1B4332] rounded-md"
+            className="sm:hidden w-full flex items-center justify-between gap-3 pb-2 mb-2 border-b border-[#F1ECE2] text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1B4332] rounded"
           >
-            <div className="w-9 h-12 sm:w-10 sm:h-13 rounded bg-[#F1ECE2] border border-[#E4DDD0] overflow-hidden shrink-0 hidden xs:block sm:block">
-              {book.coverUrl ? (
-                <img
-                  src={book.coverUrl}
-                  alt={`Bìa sách ${book.title}`}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center font-serif text-xs font-semibold text-[#1B4332]">
-                  {book.title.slice(0, 2).toUpperCase()}
-                </div>
-              )}
-            </div>
-            <div className="min-w-0">
-              <p className="font-serif text-sm font-semibold text-[#1C1917] group-hover:text-[#1B4332] transition-colors truncate">
-                {book.title}
-              </p>
-              <p className="text-xs text-[#57534E] font-mono tabular-nums truncate">
-                Trang {currentSegment?.pageNumber ?? 1}/{book.totalPages} · Đoạn{" "}
-                {currentSegmentIndex + 1}/{book.segments.length}
-              </p>
-            </div>
+            <span className="font-serif text-sm font-semibold text-[#1C1917] truncate min-w-0 flex-1">
+              {book.title}
+            </span>
+            <span className="text-xs font-mono font-semibold tabular-nums text-[#1B4332] shrink-0 whitespace-nowrap">
+              Trang {currentSegment?.pageNumber ?? 1} / {book.totalPages}
+            </span>
           </button>
 
-          {/* Center: Transport controls */}
-          <div className="flex items-center gap-1.5 sm:gap-2.5">
+          <div className="flex items-center justify-between gap-3 sm:gap-4">
+            {/* Desktop Left: Active book info with full page counter */}
             <button
               type="button"
-              onClick={onPrevSegment}
-              disabled={currentSegmentIndex === 0}
-              aria-label="Đoạn trước"
-              title="Đoạn trước"
-              className="w-9 h-9 sm:w-10 sm:h-10 inline-flex items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+              onClick={onOpenReader}
+              className="hidden sm:flex items-center gap-3 min-w-0 max-w-[300px] text-left group cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1B4332] rounded-md"
             >
-              <SkipBack className="w-4 h-4" />
+              <div className="w-10 h-13 rounded bg-[#F1ECE2] border border-[#E4DDD0] overflow-hidden shrink-0">
+                {book.coverUrl ? (
+                  <img
+                    src={book.coverUrl}
+                    alt={`Bìa sách ${book.title}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center font-serif text-xs font-semibold text-[#1B4332]">
+                    {book.title.slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="font-serif text-sm font-semibold text-[#1C1917] group-hover:text-[#1B4332] transition-colors truncate">
+                  {book.title}
+                </p>
+                <p className="text-xs text-[#57534E] font-mono tabular-nums whitespace-nowrap">
+                  <span className="font-semibold text-[#1B4332]">
+                    Trang {currentSegment?.pageNumber ?? 1} / {book.totalPages}
+                  </span>
+                  <span className="hidden md:inline text-[#78716C]">
+                    {" "}
+                    · Đoạn {currentSegmentIndex + 1}/{book.segments.length}
+                  </span>
+                </p>
+              </div>
             </button>
 
-            <button
-              type="button"
-              onClick={() => onSeekBy(-10)}
-              aria-label="Lùi 10 giây"
-              title="Lùi 10 giây"
-              className="hidden sm:inline-flex w-9 h-9 items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] transition-colors cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              aria-label={isPlaying ? "Tạm dừng" : "Phát sách nói"}
-              className="w-11 h-11 inline-flex items-center justify-center rounded-full bg-[#1B4332] hover:bg-[#143326] text-[#F9F7F2] transition-transform duration-150 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
-            >
-              {isLoadingAudio ? (
-                <Loader2 className="w-5 h-5 animate-spin" />
-              ) : isPlaying ? (
-                <Pause className="w-5 h-5 fill-current" />
-              ) : (
-                <Play className="w-5 h-5 fill-current ml-0.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onSeekBy(10)}
-              aria-label="Tiến 10 giây"
-              title="Tiến 10 giây"
-              className="hidden sm:inline-flex w-9 h-9 items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] transition-colors cursor-pointer"
-            >
-              <RotateCw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onNextSegment}
-              disabled={currentSegmentIndex >= book.segments.length - 1}
-              aria-label="Đoạn tiếp theo"
-              title="Đoạn tiếp theo"
-              className="w-9 h-9 sm:w-10 sm:h-10 inline-flex items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
-            >
-              <SkipForward className="w-4 h-4" />
-            </button>
-
-            <span className="hidden lg:inline-block ml-2 text-xs font-mono tabular-nums text-[#57534E] min-w-[78px]">
-              {formatTime(currentTime)} / {formatTime(duration)}
-            </span>
-          </div>
-
-          {/* Right: Voice toggle, speed control, volume */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            {/* Voice segmented toggle (Male / Female) */}
-            <div
-              role="group"
-              aria-label="Chọn giọng đọc"
-              className="hidden sm:inline-flex items-center p-0.5 bg-[#F1ECE2] rounded-lg border border-[#E4DDD0]"
-            >
+            {/* Center (or Left on mobile): Transport controls */}
+            <div className="flex items-center gap-1.5 sm:gap-2.5">
               <button
                 type="button"
-                onClick={() => onChangeVoice("male")}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  voice === "male"
-                    ? "bg-white text-[#1B4332] shadow-xs"
-                    : "text-[#57534E] hover:text-[#1C1917]"
-                }`}
+                onClick={onPrevSegment}
+                disabled={currentSegmentIndex === 0}
+                aria-label="Đoạn trước"
+                title="Đoạn trước"
+                className="w-9 h-9 sm:w-10 sm:h-10 inline-flex items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
               >
-                Nam · Nam Minh
+                <SkipBack className="w-4 h-4" />
               </button>
+
               <button
                 type="button"
-                onClick={() => onChangeVoice("female")}
-                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  voice === "female"
-                    ? "bg-white text-[#1B4332] shadow-xs"
-                    : "text-[#57534E] hover:text-[#1C1917]"
-                }`}
+                onClick={() => onSeekBy(-10)}
+                aria-label="Lùi 10 giây"
+                title="Lùi 10 giây"
+                className="hidden sm:inline-flex w-9 h-9 items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] transition-colors cursor-pointer"
               >
-                Nữ · Hoài My
+                <RotateCcw className="w-4 h-4" />
               </button>
+
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                aria-label={isPlaying ? "Tạm dừng" : "Phát sách nói"}
+                className="w-11 h-11 inline-flex items-center justify-center rounded-full bg-[#1B4332] hover:bg-[#143326] text-[#F9F7F2] transition-transform duration-150 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+              >
+                {isLoadingAudio ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : isPlaying ? (
+                  <Pause className="w-5 h-5 fill-current" />
+                ) : (
+                  <Play className="w-5 h-5 fill-current ml-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSeekBy(10)}
+                aria-label="Tiến 10 giây"
+                title="Tiến 10 giây"
+                className="hidden sm:inline-flex w-9 h-9 items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] transition-colors cursor-pointer"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onNextSegment}
+                disabled={currentSegmentIndex >= book.segments.length - 1}
+                aria-label="Đoạn tiếp theo"
+                title="Đoạn tiếp theo"
+                className="w-9 h-9 sm:w-10 sm:h-10 inline-flex items-center justify-center rounded-full text-[#44403C] hover:bg-[#F1ECE2] disabled:opacity-35 disabled:hover:bg-transparent transition-colors cursor-pointer"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+
+              <span className="hidden lg:inline-block ml-2 text-xs font-mono tabular-nums text-[#57534E] min-w-[78px]">
+                {formatTime(currentTime)} / {formatTime(duration)}
+              </span>
             </div>
 
-            {/* Mobile compact voice switch */}
-            <button
-              type="button"
-              onClick={() => onChangeVoice(voice === "female" ? "male" : "female")}
-              className="sm:hidden px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#F1ECE2] text-[#1C1917] whitespace-nowrap cursor-pointer"
-            >
-              {voice === "female" ? "Giọng Nữ" : "Giọng Nam"}
-            </button>
+            {/* Right: Voice toggle, speed control, volume */}
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              {/* Voice segmented toggle (Male / Female) */}
+              <div
+                role="group"
+                aria-label="Chọn giọng đọc"
+                className="hidden sm:inline-flex items-center p-0.5 bg-[#F1ECE2] rounded-lg border border-[#E4DDD0]"
+              >
+                <button
+                  type="button"
+                  onClick={() => onChangeVoice("male")}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    voice === "male"
+                      ? "bg-white text-[#1B4332] shadow-xs"
+                      : "text-[#57534E] hover:text-[#1C1917]"
+                  }`}
+                >
+                  Nam · Nam Minh
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeVoice("female")}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    voice === "female"
+                      ? "bg-white text-[#1B4332] shadow-xs"
+                      : "text-[#57534E] hover:text-[#1C1917]"
+                  }`}
+                >
+                  Nữ · Hoài My
+                </button>
+              </div>
 
-            {/* Speed selector popover */}
-            <div className="relative">
+              {/* Mobile compact voice switch */}
               <button
                 type="button"
-                onClick={() => setSpeedMenuOpen((prev) => !prev)}
-                aria-expanded={speedMenuOpen}
-                aria-label="Chỉnh tốc độ đọc"
-                className="px-2.5 py-1.5 text-xs font-mono font-medium tabular-nums rounded-lg border border-[#E4DDD0] bg-white hover:bg-[#F9F7F2] text-[#1C1917] whitespace-nowrap cursor-pointer"
+                onClick={() => onChangeVoice(voice === "female" ? "male" : "female")}
+                className="sm:hidden px-3 py-1.5 text-xs font-medium rounded-lg bg-[#F1ECE2] text-[#1C1917] whitespace-nowrap cursor-pointer"
               >
-                {playbackRate.toFixed(2).replace(/\.00$/, ".0")}x
+                {voice === "female" ? "Giọng Nữ" : "Giọng Nam"}
               </button>
+
+              {/* Speed selector popover */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSpeedMenuOpen((prev) => !prev)}
+                  aria-expanded={speedMenuOpen}
+                  aria-label="Chỉnh tốc độ đọc"
+                  className="px-2.5 py-1.5 text-xs font-mono font-medium tabular-nums rounded-lg border border-[#E4DDD0] bg-white hover:bg-[#F9F7F2] text-[#1C1917] whitespace-nowrap cursor-pointer"
+                >
+                  {playbackRate.toFixed(2).replace(/\.00$/, ".0")}x
+                </button>
 
               {speedMenuOpen && (
                 <>
@@ -362,6 +382,7 @@ export function AudioPlayerBar({
                 className="editorial-range w-20"
               />
             </div>
+          </div>
           </div>
         </div>
       </div>

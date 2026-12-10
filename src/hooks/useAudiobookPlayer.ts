@@ -7,10 +7,12 @@ import type {
 } from "../types";
 import {
   fetchNarrationAudioUrl,
-  prefetchNarrationAudio,
+  getCachedNarrationUrlSync,
+  prefetchNarrationQueue,
   TtsApiError,
 } from "../services/ttsAudioService";
 import { DeviceSpeechSession } from "../services/browserSpeechService";
+import { StudioAudioChain } from "../services/studioAudioChain";
 
 interface UseAudiobookPlayerOptions {
   book: BookItem | null;
@@ -51,6 +53,8 @@ export interface AudiobookPlayerState {
   stopAudition: () => void;
 }
 
+const PREFETCH_LOOKAHEAD = 3;
+
 function applyPreservesPitch(audio: HTMLAudioElement) {
   const el = audio as HTMLAudioElement & {
     preservesPitch?: boolean;
@@ -62,10 +66,8 @@ function applyPreservesPitch(audio: HTMLAudioElement) {
   el.webkitPreservesPitch = true;
 }
 
-function effectiveNeuralRate(baseRate: number, style: ReadingStyle): number {
-  const styleFactor =
-    style === "calm" ? 0.94 : style === "warm" ? 0.98 : 1.0;
-  return Math.max(0.55, Math.min(2.0, baseRate * styleFactor));
+function clampRate(baseRate: number): number {
+  return Math.max(0.55, Math.min(2.0, baseRate));
 }
 
 export function useAudiobookPlayer({
@@ -79,11 +81,19 @@ export function useAudiobookPlayer({
   deviceMaleVoiceURI,
   onSegmentProgress,
 }: UseAudiobookPlayerOptions): AudiobookPlayerState {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  // Dual-deck HTMLAudioElements for instant gapless paragraph transitions
+  const decksRef = useRef<[HTMLAudioElement, HTMLAudioElement] | null>(null);
+  const studioChainRef = useRef<StudioAudioChain | null>(null);
+  const activeDeckIdxRef = useRef<0 | 1>(0);
+  const loadedKeyRef = useRef<string | null>(null);
+  const standbyKeyRef = useRef<string | null>(null);
+
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
   const deviceSessionRef = useRef<DeviceSpeechSession | null>(null);
   const auditionDeviceRef = useRef<DeviceSpeechSession | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const loadingDelayTimerRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
 
   const [currentSegmentIndex, setCurrentSegmentIndex] = useState(0);
@@ -107,7 +117,6 @@ export function useAudiobookPlayer({
   const segmentIndexRef = useRef(currentSegmentIndex);
   const isPlayingRef = useRef(isPlaying);
   const pausedSentenceIdxRef = useRef(0);
-  const loadedKeyRef = useRef<string | null>(null);
   const onProgressRef = useRef(onSegmentProgress);
 
   bookRef.current = book;
@@ -122,60 +131,90 @@ export function useAudiobookPlayer({
   isPlayingRef.current = isPlaying;
   onProgressRef.current = onSegmentProgress;
 
-  // Initialize audio & offline speech sessions once
-  useEffect(() => {
-    const audio = new Audio();
-    audio.preload = "auto";
-    applyPreservesPitch(audio);
-    audioRef.current = audio;
-
-    const deviceSession = new DeviceSpeechSession();
-    const auditionDevice = new DeviceSpeechSession();
-    deviceSessionRef.current = deviceSession;
-    auditionDeviceRef.current = auditionDevice;
-
-    const handleTimeUpdate = () => {
-      if (engineRef.current !== "neural") return;
-      setCurrentTime(audio.currentTime || 0);
-      if (audio.duration && Number.isFinite(audio.duration)) {
-        setDuration(audio.duration);
-      }
-    };
-
-    const handleLoadedMetadata = () => {
-      applyPreservesPitch(audio);
-      audio.playbackRate = effectiveNeuralRate(rateRef.current, styleRef.current);
-      audio.volume = volumeRef.current;
-      if (audio.duration && Number.isFinite(audio.duration)) {
-        setDuration(audio.duration);
-      }
-    };
-
-    const handlePause = () => {
-      if (engineRef.current === "neural") setIsPlaying(false);
-    };
-
-    const handlePlay = () => {
-      if (engineRef.current === "neural") setIsPlaying(true);
-    };
-
-    audio.addEventListener("timeupdate", handleTimeUpdate);
-    audio.addEventListener("loadedmetadata", handleLoadedMetadata);
-    audio.addEventListener("pause", handlePause);
-    audio.addEventListener("play", handlePlay);
-
-    return () => {
-      audio.pause();
-      deviceSession.stop();
-      auditionDevice.stop();
-      audio.removeEventListener("timeupdate", handleTimeUpdate);
-      audio.removeEventListener("loadedmetadata", handleLoadedMetadata);
-      audio.removeEventListener("pause", handlePause);
-      audio.removeEventListener("play", handlePlay);
-      abortRef.current?.abort();
-      auditionAudioRef.current?.pause();
-    };
+  const getActiveAudio = useCallback((): HTMLAudioElement | null => {
+    const decks = decksRef.current;
+    return decks ? decks[activeDeckIdxRef.current] : null;
   }, []);
+
+  const getStandbyAudio = useCallback((): HTMLAudioElement | null => {
+    const decks = decksRef.current;
+    return decks ? decks[activeDeckIdxRef.current === 0 ? 1 : 0] : null;
+  }, []);
+
+  const clearLoadingTimer = useCallback(() => {
+    if (loadingDelayTimerRef.current !== null) {
+      window.clearTimeout(loadingDelayTimerRef.current);
+      loadingDelayTimerRef.current = null;
+    }
+  }, []);
+
+  const primeStandbyDeck = useCallback(
+    (
+      targetBookId: string,
+      nextIndex: number,
+      targetVoice: VoiceGender,
+      targetStyle: ReadingStyle,
+      url: string,
+    ) => {
+      const standby = getStandbyAudio();
+      if (!standby) return;
+      const expectedKey = `${targetBookId}:${nextIndex}:${targetVoice}:${targetStyle}`;
+      if (standbyKeyRef.current === expectedKey && standby.src === url) return;
+      standby.pause();
+      standby.src = url;
+      applyPreservesPitch(standby);
+      standby.playbackRate = clampRate(rateRef.current);
+      standby.volume = volumeRef.current;
+      standby.load();
+      standbyKeyRef.current = expectedKey;
+    },
+    [getStandbyAudio],
+  );
+
+  const scheduleRollingPrefetch = useCallback(
+    (
+      activeBook: BookItem,
+      currentIndex: number,
+      chosenVoice: VoiceGender,
+      chosenStyle: ReadingStyle,
+    ) => {
+      prefetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      prefetchAbortRef.current = controller;
+
+      const upcoming: Array<{ index: number; text: string; isHeading?: boolean }> = [];
+      for (let offset = 1; offset <= PREFETCH_LOOKAHEAD; offset++) {
+        const idx = currentIndex + offset;
+        const seg = activeBook.segments[idx];
+        if (seg) {
+          upcoming.push({ index: idx, text: seg.text, isHeading: seg.isHeading });
+        }
+      }
+      if (upcoming.length === 0) return;
+
+      void prefetchNarrationQueue(upcoming, chosenVoice, chosenStyle, {
+        signal: controller.signal,
+        onItemReady: (readyIndex, readyUrl) => {
+          if (controller.signal.aborted) return;
+          if (
+            readyIndex === segmentIndexRef.current + 1 &&
+            bookRef.current?.id === activeBook.id &&
+            voiceRef.current === chosenVoice &&
+            styleRef.current === chosenStyle
+          ) {
+            primeStandbyDeck(
+              activeBook.id,
+              readyIndex,
+              chosenVoice,
+              chosenStyle,
+              readyUrl,
+            );
+          }
+        },
+      });
+    },
+    [primeStandbyDeck],
+  );
 
   const stopAudition = useCallback(() => {
     if (auditionAudioRef.current) {
@@ -197,7 +236,8 @@ export function useAudiobookPlayer({
       },
     ) => {
       const activeBook = bookRef.current;
-      const audio = audioRef.current;
+      const audio = getActiveAudio();
+      const standby = getStandbyAudio();
       const deviceSession = deviceSessionRef.current;
       if (!activeBook || !audio || !deviceSession) return;
       if (index < 0 || index >= activeBook.segments.length) {
@@ -206,6 +246,7 @@ export function useAudiobookPlayer({
       }
 
       stopAudition();
+      clearLoadingTimer();
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -225,6 +266,8 @@ export function useAudiobookPlayer({
       setCurrentTime(0);
       setDuration(0);
       audio.pause();
+      standby?.pause();
+      standbyKeyRef.current = null;
       deviceSession.stop();
 
       onProgressRef.current?.(activeBook.id, index);
@@ -281,41 +324,60 @@ export function useAudiobookPlayer({
         return;
       }
 
-      // Free unlimited Neural TTS (vi-VN-NamMinhNeural & vi-VN-HoaiMyNeural)
-      setIsLoadingAudio(true);
+      // Attach warm studio EQ chain on user gesture & resume context
+      const chain = studioChainRef.current;
+      if (chain && decksRef.current) {
+        chain.attachAudioElement(decksRef.current[0]);
+        chain.attachAudioElement(decksRef.current[1]);
+        chain.setVoiceProfile(chosenVoice);
+        chain.resumeIfSuspended();
+      }
+
+      // Free unlimited expressive Neural TTS
+      const instantUrl = getCachedNarrationUrlSync(
+        segment.text,
+        chosenVoice,
+        chosenStyle,
+        segment.isHeading,
+      );
+      if (!instantUrl) {
+        loadingDelayTimerRef.current = window.setTimeout(() => {
+          if (seq === requestSeqRef.current) {
+            setIsLoadingAudio(true);
+          }
+        }, 140);
+      } else {
+        setIsLoadingAudio(false);
+      }
 
       try {
-        const audioUrl = await fetchNarrationAudioUrl(
-          segment.text,
-          chosenVoice,
-          controller.signal,
-        );
+        const audioUrl =
+          instantUrl ??
+          (await fetchNarrationAudioUrl(segment.text, chosenVoice, chosenStyle, {
+            isHeading: segment.isHeading,
+            signal: controller.signal,
+          }));
 
         if (seq !== requestSeqRef.current) return;
+        clearLoadingTimer();
 
-        loadedKeyRef.current = `${activeBook.id}:${index}:${chosenVoice}`;
+        loadedKeyRef.current = `${activeBook.id}:${index}:${chosenVoice}:${chosenStyle}`;
         audio.src = audioUrl;
+        audio.currentTime = 0;
         applyPreservesPitch(audio);
-        audio.playbackRate = effectiveNeuralRate(rateRef.current, chosenStyle);
+        audio.playbackRate = clampRate(rateRef.current);
         audio.volume = volumeRef.current;
+        chain?.resumeIfSuspended();
         await audio.play();
 
         if (seq === requestSeqRef.current) {
           setIsLoadingAudio(false);
           setIsPlaying(true);
-
-          // Gently prefetch next paragraph after playback is established
-          const nextSeg = activeBook.segments[index + 1];
-          if (nextSeg) {
-            window.setTimeout(() => {
-              if (seq === requestSeqRef.current) {
-                prefetchNarrationAudio(nextSeg.text, chosenVoice);
-              }
-            }, 900);
-          }
+          scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
         }
       } catch (err) {
         if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+        clearLoadingTimer();
         setIsLoadingAudio(false);
         setIsPlaying(false);
         if (err instanceof TtsApiError) {
@@ -331,49 +393,179 @@ export function useAudiobookPlayer({
         }
       }
     },
-    [stopAudition],
+    [
+      clearLoadingTimer,
+      getActiveAudio,
+      getStandbyAudio,
+      scheduleRollingPrefetch,
+      stopAudition,
+    ],
   );
 
-  // Auto-advance on neural MP3 completion
+  // Initialize dual audio decks, studio EQ chain, & offline speech sessions once
   useEffect(() => {
-    const audio = audioRef.current;
-    if (!audio) return;
+    const deckA = new Audio();
+    const deckB = new Audio();
+    deckA.preload = "auto";
+    deckB.preload = "auto";
+    applyPreservesPitch(deckA);
+    applyPreservesPitch(deckB);
+    decksRef.current = [deckA, deckB];
+    activeDeckIdxRef.current = 0;
 
-    const handleEnded = () => {
-      if (engineRef.current !== "neural") return;
-      const activeBook = bookRef.current;
-      if (!activeBook) {
-        setIsPlaying(false);
-        return;
-      }
-      const nextIndex = segmentIndexRef.current + 1;
-      if (nextIndex < activeBook.segments.length) {
+    const studioChain = new StudioAudioChain();
+    studioChainRef.current = studioChain;
+
+    const deviceSession = new DeviceSpeechSession();
+    const auditionDevice = new DeviceSpeechSession();
+    deviceSessionRef.current = deviceSession;
+    auditionDeviceRef.current = auditionDevice;
+
+    const bindDeckListeners = (deckIdx: 0 | 1, deck: HTMLAudioElement) => {
+      const isCurrentActive = () =>
+        engineRef.current === "neural" && activeDeckIdxRef.current === deckIdx;
+
+      const handleTimeUpdate = () => {
+        if (!isCurrentActive()) return;
+        setCurrentTime(deck.currentTime || 0);
+        if (deck.duration && Number.isFinite(deck.duration)) {
+          setDuration(deck.duration);
+        }
+      };
+
+      const handleLoadedMetadata = () => {
+        applyPreservesPitch(deck);
+        deck.playbackRate = clampRate(rateRef.current);
+        deck.volume = volumeRef.current;
+        if (isCurrentActive() && deck.duration && Number.isFinite(deck.duration)) {
+          setDuration(deck.duration);
+        }
+      };
+
+      const handlePause = () => {
+        if (isCurrentActive()) setIsPlaying(false);
+      };
+
+      const handlePlay = () => {
+        if (isCurrentActive()) setIsPlaying(true);
+      };
+
+      const handleEnded = () => {
+        if (!isCurrentActive()) return;
+        const activeBook = bookRef.current;
+        if (!activeBook) {
+          setIsPlaying(false);
+          return;
+        }
+
+        const nextIndex = segmentIndexRef.current + 1;
+        if (nextIndex >= activeBook.segments.length) {
+          setIsPlaying(false);
+          return;
+        }
+
+        const chosenVoice = voiceRef.current;
+        const chosenStyle = styleRef.current;
+        const nextDeckIdx: 0 | 1 = deckIdx === 0 ? 1 : 0;
+        const standby = decksRef.current?.[nextDeckIdx];
+        const expectedStandbyKey = `${activeBook.id}:${nextIndex}:${chosenVoice}:${chosenStyle}`;
+
+        // GAPLESS FAST PATH: swap immediately to pre-warmed standby deck with 0ms gap
+        if (
+          standby &&
+          standbyKeyRef.current === expectedStandbyKey &&
+          standby.src
+        ) {
+          activeDeckIdxRef.current = nextDeckIdx;
+          loadedKeyRef.current = expectedStandbyKey;
+          standbyKeyRef.current = null;
+
+          applyPreservesPitch(standby);
+          standby.playbackRate = clampRate(rateRef.current);
+          standby.volume = volumeRef.current;
+          standby.currentTime = 0;
+
+          setCurrentSegmentIndex(nextIndex);
+          segmentIndexRef.current = nextIndex;
+          setCurrentTime(0);
+          setDuration(Number.isFinite(standby.duration) ? standby.duration : 0);
+          setIsLoadingAudio(false);
+          setIsPlaying(true);
+          onProgressRef.current?.(activeBook.id, nextIndex);
+
+          studioChainRef.current?.resumeIfSuspended();
+          const playPromise = standby.play();
+          if (playPromise) {
+            playPromise
+              .then(() => {
+                scheduleRollingPrefetch(activeBook, nextIndex, chosenVoice, chosenStyle);
+              })
+              .catch(() => {
+                void loadAndPlaySegment(nextIndex, { overrideEngine: "neural" });
+              });
+          } else {
+            scheduleRollingPrefetch(activeBook, nextIndex, chosenVoice, chosenStyle);
+          }
+          return;
+        }
+
         void loadAndPlaySegment(nextIndex, { overrideEngine: "neural" });
-      } else {
-        setIsPlaying(false);
-      }
+      };
+
+      deck.addEventListener("timeupdate", handleTimeUpdate);
+      deck.addEventListener("loadedmetadata", handleLoadedMetadata);
+      deck.addEventListener("pause", handlePause);
+      deck.addEventListener("play", handlePlay);
+      deck.addEventListener("ended", handleEnded);
+
+      return () => {
+        deck.removeEventListener("timeupdate", handleTimeUpdate);
+        deck.removeEventListener("loadedmetadata", handleLoadedMetadata);
+        deck.removeEventListener("pause", handlePause);
+        deck.removeEventListener("play", handlePlay);
+        deck.removeEventListener("ended", handleEnded);
+      };
     };
 
-    audio.addEventListener("ended", handleEnded);
-    return () => audio.removeEventListener("ended", handleEnded);
-  }, [loadAndPlaySegment]);
+    const cleanupA = bindDeckListeners(0, deckA);
+    const cleanupB = bindDeckListeners(1, deckB);
 
-  // Reset cleanly when switching books
+    return () => {
+      clearLoadingTimer();
+      deckA.pause();
+      deckB.pause();
+      cleanupA();
+      cleanupB();
+      studioChain.dispose();
+      deviceSession.stop();
+      auditionDevice.stop();
+      abortRef.current?.abort();
+      prefetchAbortRef.current?.abort();
+      auditionAudioRef.current?.pause();
+    };
+  }, [clearLoadingTimer, loadAndPlaySegment, scheduleRollingPrefetch]);
+
+  // Reset cleanly when switching books and silently pre-warm initial paragraphs
   const prevBookIdRef = useRef<string | null>(null);
   useEffect(() => {
     const newBookId = book?.id ?? null;
     if (prevBookIdRef.current !== newBookId) {
       prevBookIdRef.current = newBookId;
+      clearLoadingTimer();
       abortRef.current?.abort();
+      prefetchAbortRef.current?.abort();
       requestSeqRef.current++;
       deviceSessionRef.current?.stop();
       pausedSentenceIdxRef.current = 0;
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.removeAttribute("src");
-        audioRef.current.load();
+      if (decksRef.current) {
+        for (const d of decksRef.current) {
+          d.pause();
+          d.removeAttribute("src");
+          d.load();
+        }
       }
       loadedKeyRef.current = null;
+      standbyKeyRef.current = null;
       setIsPlaying(false);
       setIsLoadingAudio(false);
       setCurrentTime(0);
@@ -385,24 +577,44 @@ export function useAudiobookPlayer({
         : 0;
       setCurrentSegmentIndex(startIndex);
       segmentIndexRef.current = startIndex;
-    }
-  }, [book]);
 
-  // Apply playbackRate & style live
-  const prevRateStyleRef = useRef(`${playbackRate}:${style}`);
+      if (book && engineRef.current === "neural") {
+        const controller = new AbortController();
+        prefetchAbortRef.current = controller;
+        const warmItems: Array<{ index: number; text: string; isHeading?: boolean }> = [];
+        for (let offset = 0; offset < 2; offset++) {
+          const seg = book.segments[startIndex + offset];
+          if (seg) {
+            warmItems.push({
+              index: startIndex + offset,
+              text: seg.text,
+              isHeading: seg.isHeading,
+            });
+          }
+        }
+        void prefetchNarrationQueue(warmItems, voiceRef.current, styleRef.current, {
+          signal: controller.signal,
+        });
+      }
+    }
+  }, [book, clearLoadingTimer]);
+
+  // Apply playbackRate live to both audio decks (style is synthesized natively in Neural prosody)
+  const prevRateRef = useRef(playbackRate);
   useEffect(() => {
-    const effRate = effectiveNeuralRate(playbackRate, style);
-    if (audioRef.current) {
-      applyPreservesPitch(audioRef.current);
-      audioRef.current.playbackRate = effRate;
+    const effRate = clampRate(playbackRate);
+    if (decksRef.current) {
+      for (const d of decksRef.current) {
+        applyPreservesPitch(d);
+        d.playbackRate = effRate;
+      }
     }
     if (auditionAudioRef.current) {
       applyPreservesPitch(auditionAudioRef.current);
       auditionAudioRef.current.playbackRate = effRate;
     }
-    const combo = `${playbackRate}:${style}`;
     if (
-      prevRateStyleRef.current !== combo &&
+      prevRateRef.current !== playbackRate &&
       engineRef.current === "device" &&
       isPlayingRef.current &&
       bookRef.current
@@ -412,25 +624,32 @@ export function useAudiobookPlayer({
         startSentenceIdx: pausedSentenceIdxRef.current,
       });
     }
-    prevRateStyleRef.current = combo;
-  }, [playbackRate, style, loadAndPlaySegment]);
+    prevRateRef.current = playbackRate;
+  }, [playbackRate, loadAndPlaySegment]);
 
-  // Apply volume live
+  // Apply volume live to both audio decks
   useEffect(() => {
-    if (audioRef.current) audioRef.current.volume = volume;
+    if (decksRef.current) {
+      for (const d of decksRef.current) {
+        d.volume = volume;
+      }
+    }
     if (auditionAudioRef.current) auditionAudioRef.current.volume = volume;
   }, [volume]);
 
-  // Re-trigger playback smoothly if engine, voice, or device URI changes while active
+  // Re-trigger playback smoothly if engine, voice, style, or device URI changes while active
   const prevConfigRef = useRef(
-    `${engine}:${voice}:${deviceFemaleVoiceURI ?? ""}:${deviceMaleVoiceURI ?? ""}`,
+    `${engine}:${voice}:${style}:${deviceFemaleVoiceURI ?? ""}:${deviceMaleVoiceURI ?? ""}`,
   );
   useEffect(() => {
-    const nextCombo = `${engine}:${voice}:${deviceFemaleVoiceURI ?? ""}:${deviceMaleVoiceURI ?? ""}`;
+    studioChainRef.current?.setVoiceProfile(voice);
+    const nextCombo = `${engine}:${voice}:${style}:${deviceFemaleVoiceURI ?? ""}:${deviceMaleVoiceURI ?? ""}`;
     if (prevConfigRef.current !== nextCombo) {
       const prevEngine = prevConfigRef.current.split(":")[0];
       prevConfigRef.current = nextCombo;
       loadedKeyRef.current = null;
+      standbyKeyRef.current = null;
+      prefetchAbortRef.current?.abort();
       if (engine === "device") {
         setError(null);
         setErrorCode(null);
@@ -444,7 +663,7 @@ export function useAudiobookPlayer({
         void loadAndPlaySegment(segmentIndexRef.current, {
           overrideEngine: engine,
           overrideVoice: voice,
-          overrideStyle: styleRef.current,
+          overrideStyle: style,
           startSentenceIdx: engine === "device" ? pausedSentenceIdxRef.current : 0,
         });
       }
@@ -452,6 +671,7 @@ export function useAudiobookPlayer({
   }, [
     engine,
     voice,
+    style,
     deviceFemaleVoiceURI,
     deviceMaleVoiceURI,
     isLoadingAudio,
@@ -463,7 +683,7 @@ export function useAudiobookPlayer({
   useEffect(() => {
     if (sleepRemainingSec === null) return;
     if (sleepRemainingSec <= 0) {
-      audioRef.current?.pause();
+      getActiveAudio()?.pause();
       deviceSessionRef.current?.stop();
       setIsPlaying(false);
       setSleepRemainingSec(null);
@@ -473,7 +693,7 @@ export function useAudiobookPlayer({
       setSleepRemainingSec((prev) => {
         if (prev === null) return null;
         if (prev <= 1) {
-          audioRef.current?.pause();
+          getActiveAudio()?.pause();
           deviceSessionRef.current?.stop();
           setIsPlaying(false);
           return null;
@@ -482,13 +702,14 @@ export function useAudiobookPlayer({
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [sleepRemainingSec !== null]);
+  }, [sleepRemainingSec !== null, getActiveAudio]);
 
   const pause = useCallback(() => {
+    clearLoadingTimer();
     abortRef.current?.abort();
     requestSeqRef.current++;
     setIsLoadingAudio(false);
-    audioRef.current?.pause();
+    getActiveAudio()?.pause();
     if (engineRef.current === "device" && deviceSessionRef.current) {
       pausedSentenceIdxRef.current = deviceSessionRef.current.getCurrentSentenceIndex();
       deviceSessionRef.current.stop();
@@ -496,11 +717,11 @@ export function useAudiobookPlayer({
       deviceSessionRef.current?.stop();
     }
     setIsPlaying(false);
-  }, []);
+  }, [clearLoadingTimer, getActiveAudio]);
 
   const togglePlayPause = useCallback(() => {
     const activeBook = bookRef.current;
-    const audio = audioRef.current;
+    const audio = getActiveAudio();
     if (!activeBook || !audio) return;
 
     if (isLoadingAudio) {
@@ -521,22 +742,39 @@ export function useAudiobookPlayer({
       return;
     }
 
-    const expectedKey = `${activeBook.id}:${segmentIndexRef.current}:${voiceRef.current}`;
+    const expectedKey = `${activeBook.id}:${segmentIndexRef.current}:${voiceRef.current}:${styleRef.current}`;
     if (loadedKeyRef.current === expectedKey && audio.src && audio.readyState >= 2) {
       stopAudition();
+      studioChainRef.current?.resumeIfSuspended();
       applyPreservesPitch(audio);
-      audio.playbackRate = effectiveNeuralRate(rateRef.current, styleRef.current);
+      audio.playbackRate = clampRate(rateRef.current);
       audio.volume = volumeRef.current;
       audio
         .play()
-        .then(() => setIsPlaying(true))
+        .then(() => {
+          setIsPlaying(true);
+          scheduleRollingPrefetch(
+            activeBook,
+            segmentIndexRef.current,
+            voiceRef.current,
+            styleRef.current,
+          );
+        })
         .catch(() => {
           void loadAndPlaySegment(segmentIndexRef.current, { overrideEngine: "neural" });
         });
     } else {
       void loadAndPlaySegment(segmentIndexRef.current, { overrideEngine: "neural" });
     }
-  }, [isLoadingAudio, isPlaying, pause, stopAudition, loadAndPlaySegment]);
+  }, [
+    getActiveAudio,
+    isLoadingAudio,
+    isPlaying,
+    loadAndPlaySegment,
+    pause,
+    scheduleRollingPrefetch,
+    stopAudition,
+  ]);
 
   const playSegment = useCallback(
     (index: number) => {
@@ -588,23 +826,26 @@ export function useAudiobookPlayer({
         return;
       }
 
-      const audio = audioRef.current;
+      const audio = getActiveAudio();
       if (!audio || !Number.isFinite(audio.duration)) return;
       const target = Math.max(0, Math.min(audio.duration, audio.currentTime + deltaSeconds));
       audio.currentTime = target;
       setCurrentTime(target);
     },
-    [loadAndPlaySegment],
+    [getActiveAudio, loadAndPlaySegment],
   );
 
-  const seekTo = useCallback((seconds: number) => {
-    if (engineRef.current !== "neural") return;
-    const audio = audioRef.current;
-    if (!audio || !Number.isFinite(audio.duration)) return;
-    const target = Math.max(0, Math.min(audio.duration, seconds));
-    audio.currentTime = target;
-    setCurrentTime(target);
-  }, []);
+  const seekTo = useCallback(
+    (seconds: number) => {
+      if (engineRef.current !== "neural") return;
+      const audio = getActiveAudio();
+      if (!audio || !Number.isFinite(audio.duration)) return;
+      const target = Math.max(0, Math.min(audio.duration, seconds));
+      audio.currentTime = target;
+      setCurrentTime(target);
+    },
+    [getActiveAudio],
+  );
 
   const setSleepMinutes = useCallback((minutes: number | null) => {
     setSleepRemainingSec(minutes ? minutes * 60 : null);
@@ -622,7 +863,7 @@ export function useAudiobookPlayer({
       sampleText: string,
     ) => {
       if (isPlayingRef.current) {
-        audioRef.current?.pause();
+        getActiveAudio()?.pause();
         deviceSessionRef.current?.stop();
         setIsPlaying(false);
       }
@@ -657,12 +898,19 @@ export function useAudiobookPlayer({
       }
 
       try {
-        const url = await fetchNarrationAudioUrl(sampleText, targetVoice);
+        const url = await fetchNarrationAudioUrl(sampleText, targetVoice, targetStyle);
         const previewAudio = new Audio(url);
         applyPreservesPitch(previewAudio);
-        previewAudio.playbackRate = effectiveNeuralRate(rateRef.current, targetStyle);
+        previewAudio.playbackRate = clampRate(rateRef.current);
         previewAudio.volume = volumeRef.current;
         auditionAudioRef.current = previewAudio;
+
+        const chain = studioChainRef.current;
+        if (chain) {
+          chain.attachAudioElement(previewAudio);
+          chain.setVoiceProfile(targetVoice);
+          chain.resumeIfSuspended();
+        }
 
         previewAudio.onended = () => setAuditioningVoice(null);
         previewAudio.onerror = () => setAuditioningVoice(null);
@@ -683,7 +931,7 @@ export function useAudiobookPlayer({
         }
       }
     },
-    [],
+    [getActiveAudio],
   );
 
   return {
