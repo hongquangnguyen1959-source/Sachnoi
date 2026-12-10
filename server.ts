@@ -5,7 +5,11 @@ import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
-import { synthesizeNeuralSpeech, type VoiceGender } from "./lib/neuralTts.ts";
+import {
+  streamNeuralSpeech,
+  synthesizeNeuralSpeech,
+  type VoiceGender,
+} from "./lib/neuralTts.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,7 +65,63 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Primary free, unlimited Neural TTS endpoint (bilingual Vietnamese & English)
+  // Progressive streaming GET route for instant playback start (~0.4-0.8s first audio byte)
+  app.get("/api/tts-neural", async (req: Request, res: Response) => {
+    try {
+      const rawText = typeof req.query?.text === "string" ? req.query.text : "";
+      if (!rawText.trim()) {
+        res.status(400).json({
+          code: "EMPTY_TEXT",
+          error: "Nội dung văn bản cần đọc đang trống.",
+        });
+        return;
+      }
+      if (rawText.length > 3000) {
+        res.status(400).json({
+          code: "TEXT_TOO_LONG",
+          error: "Đoạn văn quá dài cho một lượt tổng hợp âm thanh.",
+        });
+        return;
+      }
+
+      const voice: VoiceGender = req.query?.voice === "female" ? "female" : "male";
+      const rawStyle = req.query?.style;
+      const style: ReadingStyle =
+        rawStyle === "natural" || rawStyle === "calm" ? rawStyle : "warm";
+      const isHeading = req.query?.isHeading === "1";
+
+      await streamNeuralSpeech(rawText, voice, style, isHeading, {
+        onHeadersReady: () => {
+          res.status(200);
+          res.setHeader("Content-Type", "audio/mpeg");
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        },
+        onChunk: (chunk) => {
+          if (!res.writableEnded) {
+            res.write(chunk);
+          }
+        },
+      });
+
+      if (!res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[Neural TTS Stream Error]", message.slice(0, 220));
+      res.status(502).json({
+        code: "NEURAL_TTS_ERROR",
+        error:
+          "Kết nối máy chủ giọng đọc tạm gián đoạn. Vui lòng thử lại hoặc chuyển sang Giọng thiết bị.",
+      });
+    }
+  });
+
+  // Primary free, unlimited Neural TTS endpoint (single continuous voice, buffered for prefetch/cache)
   app.post("/api/tts-neural", async (req: Request, res: Response) => {
     try {
       const rawText = typeof req.body?.text === "string" ? req.body.text : "";

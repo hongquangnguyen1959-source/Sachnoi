@@ -49,6 +49,7 @@ interface ReaderViewProps {
   onPlaySegment: (index: number) => void;
   onTogglePlay: () => void;
   onChangeFontSize: (size: "sm" | "md" | "lg") => void;
+  onPrewarmVisibleSegments?: (indices: number[]) => void;
   onBackToLibrary: () => void;
 }
 
@@ -64,6 +65,7 @@ export function ReaderView({
   onPlaySegment,
   onTogglePlay,
   onChangeFontSize,
+  onPrewarmVisibleSegments,
   onBackToLibrary,
 }: ReaderViewProps) {
   const [viewMode, setViewMode] = useState<"text" | "pdf">("text");
@@ -76,6 +78,10 @@ export function ReaderView({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfContainerRef = useRef<HTMLDivElement | null>(null);
   const segmentRefs = useRef<Map<number, HTMLElement>>(new Map());
+  const visibleIndicesRef = useRef<Set<number>>(new Set());
+  const prewarmTimerRef = useRef<number | null>(null);
+  const prewarmCbRef = useRef(onPrewarmVisibleSegments);
+  prewarmCbRef.current = onPrewarmVisibleSegments;
 
   useEffect(() => {
     setViewMode("text");
@@ -108,6 +114,54 @@ export function ReaderView({
       node.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [currentSegmentIndex, viewMode, autoScroll]);
+
+  // Quietly pre-warm up to 2 paragraphs currently visible in the viewport after scrolling settles,
+  // so tapping any visible paragraph on another page starts instantaneously (0ms).
+  useEffect(() => {
+    if (viewMode !== "text" || !book || engine !== "neural") return;
+    if (typeof IntersectionObserver === "undefined") return;
+
+    visibleIndicesRef.current.clear();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const idxStr = (entry.target as HTMLElement).dataset.segIndex;
+          if (!idxStr) continue;
+          const idx = Number(idxStr);
+          if (entry.isIntersecting) {
+            visibleIndicesRef.current.add(idx);
+          } else {
+            visibleIndicesRef.current.delete(idx);
+          }
+        }
+        if (prewarmTimerRef.current !== null) {
+          window.clearTimeout(prewarmTimerRef.current);
+        }
+        prewarmTimerRef.current = window.setTimeout(() => {
+          const sorted = Array.from(visibleIndicesRef.current)
+            .sort((a, b) => a - b)
+            .slice(0, 2);
+          if (sorted.length > 0) {
+            prewarmCbRef.current?.(sorted);
+          }
+        }, 420);
+      },
+      { rootMargin: "-15% 0px -25% 0px", threshold: 0.1 },
+    );
+
+    for (const [idx, el] of segmentRefs.current.entries()) {
+      el.dataset.segIndex = String(idx);
+      observer.observe(el);
+    }
+
+    return () => {
+      observer.disconnect();
+      if (prewarmTimerRef.current !== null) {
+        window.clearTimeout(prewarmTimerRef.current);
+        prewarmTimerRef.current = null;
+      }
+    };
+  }, [book?.id, viewMode, engine]);
 
   useEffect(() => {
     if (viewMode !== "pdf" || !pdfBuffer || !canvasRef.current) return;

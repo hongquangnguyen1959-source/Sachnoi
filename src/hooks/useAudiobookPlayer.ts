@@ -6,8 +6,10 @@ import type {
   VoiceGender,
 } from "../types";
 import {
+  buildStreamingNarrationUrl,
   fetchNarrationAudioUrl,
   getCachedNarrationUrlSync,
+  getLocalCachedNarrationUrl,
   prefetchNarrationQueue,
   TtsApiError,
 } from "../services/ttsAudioService";
@@ -51,6 +53,7 @@ export interface AudiobookPlayerState {
     sampleText: string,
   ) => Promise<void>;
   stopAudition: () => void;
+  prewarmSegments: (indices: number[]) => void;
 }
 
 // Keep 6 full paragraphs pre-buffered ahead so even long bilingual passages transition with 0ms gap
@@ -283,6 +286,27 @@ export function useAudiobookPlayer({
             );
           }
         },
+      }).then(() => {
+        // After forward buffer is warm, silently pre-warm the current paragraph in the OPPOSITE
+        // gender so tapping Male <-> Female switches instantaneously (0ms)!
+        if (controller.signal.aborted) return;
+        const curSeg = activeBook.segments[segmentIndexRef.current];
+        if (!curSeg) return;
+        const oppositeVoice: VoiceGender = chosenVoice === "male" ? "female" : "male";
+        if (
+          !getCachedNarrationUrlSync(
+            curSeg.text,
+            oppositeVoice,
+            chosenStyle,
+            curSeg.isHeading,
+          )
+        ) {
+          void fetchNarrationAudioUrl(curSeg.text, oppositeVoice, chosenStyle, {
+            isHeading: curSeg.isHeading,
+          }).catch(() => {
+            // Silent opposite-voice warm failure
+          });
+        }
       });
     },
     [clearPrefetchDelayTimer, primeStandbyDeck],
@@ -411,7 +435,7 @@ export function useAudiobookPlayer({
         chain.resumeIfSuspended();
       }
 
-      // Free unlimited expressive Neural TTS
+      // Free unlimited single-voice expressive Neural TTS
       const instantUrl = getCachedNarrationUrlSync(
         segment.text,
         chosenVoice,
@@ -420,35 +444,59 @@ export function useAudiobookPlayer({
       );
 
       if (!instantUrl) {
-        // Wait 320ms before displaying loading spinner so fast IndexedDB / in-flight hits stay seamless
+        // Wait 320ms before displaying loading spinner so fast local/stream hits stay seamless
         loadingDelayTimerRef.current = window.setTimeout(() => {
           if (seq === requestSeqRef.current) {
             setIsLoadingAudio(true);
           }
         }, 320);
 
-        // Kick off lookahead prefetching right away (after 150ms priority head-start for current segment)
-        // so N+1 and N+2 are ALREADY synthesizing in parallel while N downloads!
+        // Kick off lookahead prefetching right away so N+1..N+6 buffer in parallel
         prefetchDelayTimerRef.current = window.setTimeout(() => {
           if (seq === requestSeqRef.current && bookRef.current?.id === activeBook.id) {
             scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
           }
-        }, 150);
+        }, 180);
       } else {
         setIsLoadingAudio(false);
         scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
       }
 
       try {
-        const audioUrl =
+        // 1. RAM cache (0ms) or IndexedDB (~3ms offline)
+        const localUrl =
           instantUrl ??
-          (await fetchNarrationAudioUrl(segment.text, chosenVoice, chosenStyle, {
-            isHeading: segment.isHeading,
-            signal: controller.signal,
-          }));
+          (await getLocalCachedNarrationUrl(
+            segment.text,
+            chosenVoice,
+            chosenStyle,
+            segment.isHeading,
+          ));
 
         if (seq !== requestSeqRef.current) return;
-        clearLoadingTimer();
+
+        // 2. If not cached locally, stream progressively via GET /api/tts-neural so audio starts
+        // on the VERY FIRST MP3 chunk (~0.4-0.8s) instead of waiting for full paragraph download!
+        const streamUrl = !localUrl
+          ? buildStreamingNarrationUrl(
+              segment.text,
+              chosenVoice,
+              chosenStyle,
+              segment.isHeading,
+            )
+          : null;
+
+        let audioUrl = localUrl ?? streamUrl;
+        let usedProgressiveStream = Boolean(!localUrl && streamUrl);
+
+        if (!audioUrl) {
+          audioUrl = await fetchNarrationAudioUrl(segment.text, chosenVoice, chosenStyle, {
+            isHeading: segment.isHeading,
+            signal: controller.signal,
+          });
+        }
+
+        if (seq !== requestSeqRef.current) return;
 
         loadedKeyRef.current = `${activeBook.id}:${index}:${chosenVoice}:${chosenStyle}`;
         audio.muted = false;
@@ -458,12 +506,38 @@ export function useAudiobookPlayer({
         audio.playbackRate = clampRate(rateRef.current);
         audio.volume = volumeRef.current;
         chain?.resumeIfSuspended();
-        await audio.play();
+
+        try {
+          await audio.play();
+        } catch (streamPlayErr) {
+          // If progressive GET stream failed (e.g. transient 502), cleanly retry via buffered POST
+          if (!usedProgressiveStream || controller.signal.aborted || seq !== requestSeqRef.current) {
+            throw streamPlayErr;
+          }
+          const fallbackUrl = await fetchNarrationAudioUrl(
+            segment.text,
+            chosenVoice,
+            chosenStyle,
+            {
+              isHeading: segment.isHeading,
+              signal: controller.signal,
+            },
+          );
+          if (seq !== requestSeqRef.current) return;
+          audio.muted = false;
+          audio.src = fallbackUrl;
+          audio.currentTime = 0;
+          applyPreservesPitch(audio);
+          audio.playbackRate = clampRate(rateRef.current);
+          audio.volume = volumeRef.current;
+          chain?.resumeIfSuspended();
+          await audio.play();
+        }
 
         if (seq === requestSeqRef.current) {
+          clearLoadingTimer();
           setIsLoadingAudio(false);
           setIsPlaying(true);
-          // Ensure lookahead queue is running & standby deck primed if N+1 finished while N was starting
           scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
         }
       } catch (err) {
@@ -544,6 +618,14 @@ export function useAudiobookPlayer({
 
       const handlePlay = () => {
         if (isCurrentActive()) setIsPlaying(true);
+      };
+
+      const handlePlaying = () => {
+        if (isCurrentActive()) {
+          clearLoadingTimer();
+          setIsLoadingAudio(false);
+          setIsPlaying(true);
+        }
       };
 
       const handleEnded = () => {
@@ -661,6 +743,7 @@ export function useAudiobookPlayer({
       deck.addEventListener("loadedmetadata", handleLoadedMetadata);
       deck.addEventListener("pause", handlePause);
       deck.addEventListener("play", handlePlay);
+      deck.addEventListener("playing", handlePlaying);
       deck.addEventListener("ended", handleEnded);
 
       return () => {
@@ -668,6 +751,7 @@ export function useAudiobookPlayer({
         deck.removeEventListener("loadedmetadata", handleLoadedMetadata);
         deck.removeEventListener("pause", handlePause);
         deck.removeEventListener("play", handlePlay);
+        deck.removeEventListener("playing", handlePlaying);
         deck.removeEventListener("ended", handleEnded);
       };
     };
@@ -1091,6 +1175,32 @@ export function useAudiobookPlayer({
     [getActiveAudio],
   );
 
+  const prewarmSegments = useCallback((indices: number[]) => {
+    const activeBook = bookRef.current;
+    if (!activeBook || engineRef.current !== "neural" || indices.length === 0) return;
+    const chosenVoice = voiceRef.current;
+    const chosenStyle = styleRef.current;
+
+    const toWarm = indices
+      .map((idx) => activeBook.segments[idx])
+      .filter(
+        (seg): seg is NonNullable<typeof seg> =>
+          Boolean(seg) &&
+          !getCachedNarrationUrlSync(seg.text, chosenVoice, chosenStyle, seg.isHeading),
+      )
+      .slice(0, 2)
+      .map((seg) => ({
+        index: seg.index,
+        text: seg.text,
+        isHeading: seg.isHeading,
+      }));
+
+    if (toWarm.length === 0) return;
+    void prefetchNarrationQueue(toWarm, chosenVoice, chosenStyle, {
+      concurrency: 2,
+    });
+  }, []);
+
   return {
     currentSegmentIndex,
     isPlaying,
@@ -1112,5 +1222,6 @@ export function useAudiobookPlayer({
     clearError,
     auditionVoice,
     stopAudition,
+    prewarmSegments,
   };
 }

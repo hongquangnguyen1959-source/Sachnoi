@@ -1,5 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "http";
-import { synthesizeNeuralSpeech, type VoiceGender } from "../lib/neuralTts.ts";
+import {
+  streamNeuralSpeech,
+  synthesizeNeuralSpeech,
+  type VoiceGender,
+} from "../lib/neuralTts.ts";
 
 interface VercelLikeRequest extends IncomingMessage {
   body?: unknown;
@@ -46,10 +50,70 @@ export default async function handler(
     return;
   }
 
+  // GET: Progressive MP3 streaming directly to <audio src="/api/tts-neural?..."> for instant start
+  if (req.method === "GET") {
+    try {
+      const parsed = new URL(req.url || "/", "http://localhost");
+      const rawText = parsed.searchParams.get("text") || "";
+      if (!rawText.trim()) {
+        sendJson(res, 400, {
+          code: "EMPTY_TEXT",
+          error: "Nội dung văn bản cần đọc đang trống.",
+        });
+        return;
+      }
+      if (rawText.length > 3000) {
+        sendJson(res, 400, {
+          code: "TEXT_TOO_LONG",
+          error: "Đoạn văn quá dài cho một lượt tổng hợp âm thanh.",
+        });
+        return;
+      }
+
+      const voice: VoiceGender =
+        parsed.searchParams.get("voice") === "female" ? "female" : "male";
+      const rawStyle = parsed.searchParams.get("style");
+      const style =
+        rawStyle === "natural" || rawStyle === "calm" ? rawStyle : "warm";
+      const isHeading = parsed.searchParams.get("isHeading") === "1";
+
+      await streamNeuralSpeech(rawText, voice, style, isHeading, {
+        onHeadersReady: () => {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "audio/mpeg");
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        },
+        onChunk: (chunk) => {
+          if (!res.writableEnded) {
+            res.write(chunk);
+          }
+        },
+      });
+
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return;
+    } catch (err) {
+      if (res.headersSent) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn("[Vercel Neural TTS Stream Error]", message.slice(0, 220));
+      sendJson(res, 502, {
+        code: "NEURAL_TTS_ERROR",
+        error:
+          "Kết nối máy chủ giọng đọc tạm gián đoạn. Vui lòng thử lại hoặc chuyển sang Giọng thiết bị.",
+      });
+      return;
+    }
+  }
+
   if (req.method !== "POST") {
     sendJson(res, 405, {
       code: "METHOD_NOT_ALLOWED",
-      error: "Chỉ hỗ trợ phương thức POST.",
+      error: "Chỉ hỗ trợ phương thức GET hoặc POST.",
     });
     return;
   }
@@ -103,7 +167,7 @@ export default async function handler(
     sendJson(res, 502, {
       code: "NEURAL_TTS_ERROR",
       error:
-        "Kết nối máy chủ giọng đọc tạm gián đoạn. Vui lòng bấm Thử lại hoặc chuyển sang Giọng thiết bị (ngoại tuyến).",
+        "Kết nối máy chủ giọng đọc tạm gián đoạn. Vui lòng thử lại hoặc chuyển sang Giọng thiết bị.",
     });
   }
 }

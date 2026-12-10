@@ -309,6 +309,7 @@ export default function App() {
             onPlaySegment={player.playSegment}
             onTogglePlay={player.togglePlayPause}
             onChangeFontSize={handleChangeFontSize}
+            onPrewarmVisibleSegments={player.prewarmSegments}
             onBackToLibrary={() => setActiveTab("library")}
           />
         )}

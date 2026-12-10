@@ -24,7 +24,31 @@ function makeKey(
   style: ReadingStyle,
   isHeading = false,
 ): string {
-  return `neural-v5::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
+  return `neural-v6::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
+}
+
+/**
+ * Builds a same-origin GET progressive MP3 streaming URL so <audio> can start playing
+ * as soon as the very first audio chunk arrives (~0.4-0.8s) on uncached clicks or voice switches.
+ * Returns null if the URL would exceed safe browser/proxy length limits (falling back to POST).
+ */
+export function buildStreamingNarrationUrl(
+  text: string,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  isHeading = false,
+): string | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const params = new URLSearchParams({
+    v: "6",
+    voice,
+    style,
+    isHeading: isHeading ? "1" : "0",
+    text: trimmed,
+  });
+  const url = `/api/tts-neural?${params.toString()}`;
+  return url.length <= 3600 ? url : null;
 }
 
 function storeCachedUrl(key: string, objectUrl: string): void {
@@ -55,6 +79,27 @@ export function getCachedNarrationUrlSync(
   audioUrlCache.delete(key);
   audioUrlCache.set(key, hit);
   return hit;
+}
+
+/**
+ * Checks RAM cache then IndexedDB (~2-5ms) without touching the network.
+ */
+export async function getLocalCachedNarrationUrl(
+  text: string,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  isHeading = false,
+): Promise<string | null> {
+  const syncHit = getCachedNarrationUrlSync(text, voice, style, isHeading);
+  if (syncHit) return syncHit;
+
+  const key = makeKey(text, voice, style, isHeading);
+  const storedBlob = await loadCachedAudioBlob(key);
+  if (!storedBlob) return null;
+
+  const objectUrl = URL.createObjectURL(storedBlob);
+  storeCachedUrl(key, objectUrl);
+  return objectUrl;
 }
 
 async function fetchAudioBlobWithRetry(

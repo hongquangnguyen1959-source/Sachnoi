@@ -1,35 +1,24 @@
 import crypto from "crypto";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import {
-  buildExpressiveNeuralRuns,
+  detectSentenceEmotion,
   normalizeTextForSpeech,
-  type ExpressiveNeuralRun,
+  shapeTextForExpressiveNarration,
   type ExpressiveStyle,
 } from "../src/utils/speechText.ts";
 
 export type VoiceGender = "female" | "male";
 export type NeuralReadingStyle = ExpressiveStyle;
 
-const VOICE_MAP: Record<
-  "vi" | "en",
-  Record<VoiceGender, { voiceName: string; locale: string }>
-> = {
-  vi: {
-    male: { voiceName: "vi-VN-NamMinhNeural", locale: "vi-VN" },
-    female: { voiceName: "vi-VN-HoaiMyNeural", locale: "vi-VN" },
-  },
-  en: {
-    male: { voiceName: "en-US-AndrewMultilingualNeural", locale: "en-US" },
-    female: { voiceName: "en-US-AvaMultilingualNeural", locale: "en-US" },
-  },
+// Single consistent narrator voice for each gender — speaks Vietnamese and embedded English names
+// continuously in one unbroken voice without jarring mid-sentence voice switching or gaps.
+const VOICE_MAP: Record<VoiceGender, { voiceName: string; locale: string }> = {
+  male: { voiceName: "vi-VN-NamMinhNeural", locale: "vi-VN" },
+  female: { voiceName: "vi-VN-HoaiMyNeural", locale: "vi-VN" },
 };
 
-const MAX_CACHE_ENTRIES = 200;
+const MAX_CACHE_ENTRIES = 260;
 const audioCache = new Map<string, { buffer: Buffer; mimeType: string }>();
-
-// Per-run LRU cache so recurring English names (e.g. "Dale Carnegie", "First News") are instant 0ms hits
-const MAX_RUN_CACHE_ENTRIES = 360;
-const runAudioCache = new Map<string, Buffer>();
 
 function getCacheKey(
   voice: VoiceGender,
@@ -39,16 +28,7 @@ function getCacheKey(
 ): string {
   return crypto
     .createHash("sha256")
-    .update(`neural-v5|${voice}|${style}|${isHeading ? "H" : "P"}|${normalizedText}`)
-    .digest("hex");
-}
-
-function getRunCacheKey(run: ExpressiveNeuralRun, voice: VoiceGender, cleanText: string): string {
-  return crypto
-    .createHash("sha256")
-    .update(
-      `run-v5|${run.lang}|${voice}|${run.rate}|${run.pitch}|${run.volume}|${cleanText}`,
-    )
+    .update(`neural-v6|${voice}|${style}|${isHeading ? "H" : "P"}|${normalizedText}`)
     .digest("hex");
 }
 
@@ -68,22 +48,6 @@ function setInCache(key: string, buffer: Buffer, mimeType: string): void {
   audioCache.set(key, { buffer, mimeType });
 }
 
-function getRunFromCache(key: string): Buffer | undefined {
-  const hit = runAudioCache.get(key);
-  if (!hit) return undefined;
-  runAudioCache.delete(key);
-  runAudioCache.set(key, hit);
-  return hit;
-}
-
-function setRunInCache(key: string, buffer: Buffer): void {
-  if (runAudioCache.size >= MAX_RUN_CACHE_ENTRIES) {
-    const oldestKey = runAudioCache.keys().next().value;
-    if (oldestKey) runAudioCache.delete(oldestKey);
-  }
-  runAudioCache.set(key, buffer);
-}
-
 function escapeXmlForSsml(input: string): string {
   return input
     .replace(/&/g, "&amp;")
@@ -93,16 +57,155 @@ function escapeXmlForSsml(input: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function cleanRunTextForVoice(text: string): string {
-  return text.replace(/^["“”'‘’]+|["“”'‘’]+$/g, "").trim() || text.trim();
+function clampInt(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function formatSignedPercent(n: number): string {
+  const v = clampInt(n, -22, 22);
+  return `${v >= 0 ? "+" : ""}${v}%`;
+}
+
+function formatSignedHz(n: number): string {
+  const v = clampInt(n, -10, 10);
+  return `${v >= 0 ? "+" : ""}${v}Hz`;
 }
 
 /**
- * Conservatively trims trailing silence padding frames from a 24kHz mono 96kbps MP3 clip
- * (288 bytes/frame, 24ms/frame) when stitching mid-sentence bilingual runs, while preserving
- * natural human breathing pauses at true sentence endings.
+ * Computes consistent expressive prosody for a paragraph so the narrator reads smoothly
+ * in one natural voice with appropriate emotional tone.
  */
-function trimTrailingMp3SilenceForJoin(buffer: Buffer, keepBreathPause: boolean): Buffer {
+function buildParagraphProsody(
+  shapedText: string,
+  voice: VoiceGender,
+  style: NeuralReadingStyle,
+  isHeading: boolean,
+): { rate: string; pitch: string; volume: string } {
+  let baseRate = -5;
+  let basePitch = voice === "male" ? -3 : -2;
+  let baseVolume = 2;
+
+  if (style === "natural") {
+    baseRate = -2;
+    basePitch = voice === "male" ? -2 : -1;
+    baseVolume = 0;
+  } else if (style === "calm") {
+    baseRate = -11;
+    basePitch = voice === "male" ? -5 : -4;
+    baseVolume = -3;
+  }
+
+  const emotion = detectSentenceEmotion(shapedText, isHeading);
+  let rateDelta = 0;
+  let pitchDelta = 0;
+  let volDelta = 0;
+
+  switch (emotion) {
+    case "heading":
+      rateDelta = -6;
+      pitchDelta = -2;
+      volDelta = 3;
+      break;
+    case "question":
+      rateDelta = -2;
+      pitchDelta = 2;
+      volDelta = 1;
+      break;
+    case "exclamation":
+      rateDelta = 1;
+      pitchDelta = 2;
+      volDelta = 4;
+      break;
+    case "quote":
+      rateDelta = -3;
+      pitchDelta = voice === "male" ? -1 : 1;
+      volDelta = 1;
+      break;
+    case "reflective":
+      rateDelta = -4;
+      pitchDelta = -2;
+      volDelta = -1;
+      break;
+    case "neutral":
+      break;
+  }
+
+  return {
+    rate: formatSignedPercent(baseRate + rateDelta),
+    pitch: formatSignedHz(basePitch + pitchDelta),
+    volume: formatSignedPercent(baseVolume + volDelta),
+  };
+}
+
+interface TextChunk {
+  text: string;
+  endsSentence: boolean;
+}
+
+/**
+ * Splits long paragraphs (> 165 chars) into balanced ~110-155 char natural sentence/clause chunks
+ * (NEVER splitting inside an English name or phrase!). All chunks use the EXACT same voice & prosody
+ * and synthesize in parallel, preventing slow 15-25s Bing stalls on long paragraphs while keeping
+ * speech 100% continuous and unbroken.
+ */
+function splitIntoFastSameVoiceChunks(shapedText: string): TextChunk[] {
+  const trimmed = shapedText.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= 165) {
+    return [{ text: trimmed, endsSentence: /[.!?…]["”'’)]*$/.test(trimmed) }];
+  }
+
+  const rawSentences =
+    trimmed.match(/[^.!?…]+[.!?…]+["”'’)]*(?:\s+|$)|[^.!?…]+$/g) || [trimmed];
+
+  const pieces: TextChunk[] = [];
+  for (const raw of rawSentences) {
+    const s = raw.trim();
+    if (!s) continue;
+    if (s.length <= 165) {
+      pieces.push({ text: s, endsSentence: true });
+      continue;
+    }
+
+    // Break an extra-long sentence cleanly at natural commas / colons / semicolons
+    const clauses = s.split(/(?<=[,;:])\s+/);
+    let buf = "";
+    for (let i = 0; i < clauses.length; i++) {
+      const clause = clauses[i];
+      if (!buf) {
+        buf = clause;
+      } else if (buf.length + clause.length + 1 <= 155) {
+        buf = `${buf} ${clause}`;
+      } else {
+        pieces.push({ text: buf, endsSentence: false });
+        buf = clause;
+      }
+    }
+    if (buf) {
+      pieces.push({ text: buf, endsSentence: true });
+    }
+  }
+
+  // Merge tiny consecutive pieces so we never create unnecessary extra connections
+  const merged: TextChunk[] = [];
+  for (const piece of pieces) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.text.length + piece.text.length + 1 <= 155) {
+      prev.text = `${prev.text} ${piece.text}`;
+      prev.endsSentence = piece.endsSentence;
+    } else {
+      merged.push({ ...piece });
+    }
+  }
+
+  return merged.length > 0 ? merged : [{ text: trimmed, endsSentence: true }];
+}
+
+/**
+ * Conservatively trims excess trailing silence padding from 24kHz 96kbps MP3 frames (288B/24ms)
+ * between consecutive same-voice chunks so sentence & comma flow sounds completely natural.
+ */
+function trimTrailingMp3SilenceForJoin(buffer: Buffer, endsSentence: boolean): Buffer {
   const FRAME_SIZE_96K = 288;
   if (
     buffer.length < FRAME_SIZE_96K * 24 ||
@@ -112,117 +215,131 @@ function trimTrailingMp3SilenceForJoin(buffer: Buffer, keepBreathPause: boolean)
   ) {
     return buffer;
   }
-  const framesToTrim = keepBreathPause ? 3 : 10;
+  const framesToTrim = endsSentence ? 3 : 8;
   return buffer.subarray(0, buffer.length - FRAME_SIZE_96K * framesToTrim);
 }
 
-// Bounded 6-slot concurrency semaphore so multi-run bilingual paragraphs synthesize in a single
-// fast parallel wave (~1-2s) while still bounding peak sockets per server instance
-const MAX_CONCURRENT_SOCKETS = 6;
-let activeSockets = 0;
-const socketWaiters: Array<() => void> = [];
+const inFlightServerSynth = new Map<string, Promise<Buffer>>();
 
-async function withSocketSlot<T>(task: () => Promise<T>): Promise<T> {
-  if (activeSockets >= MAX_CONCURRENT_SOCKETS) {
-    await new Promise<void>((resolve) => socketWaiters.push(resolve));
-  }
-  activeSockets++;
-  try {
-    return await task();
-  } finally {
-    activeSockets--;
-    const next = socketWaiters.shift();
-    if (next) next();
-  }
+interface PreparedPayload {
+  cacheKey: string;
+  normalizedText: string;
+  chunks: TextChunk[];
+  voiceName: string;
+  locale: string;
+  prosody: { rate: string; pitch: string; volume: string };
 }
 
-const inFlightServerSynth = new Map<string, Promise<Buffer>>();
-const inFlightRunSynth = new Map<string, Promise<Buffer>>();
-
-async function synthesizeSingleRun(
-  run: ExpressiveNeuralRun,
+function preparePayload(
+  rawText: string,
   voice: VoiceGender,
+  style: NeuralReadingStyle,
+  isHeading: boolean,
+): PreparedPayload {
+  const normalizedText = normalizeTextForSpeech(rawText);
+  if (!normalizedText) {
+    throw new Error("EMPTY_TEXT");
+  }
+  if (normalizedText.length > 2600) {
+    throw new Error("TEXT_TOO_LONG");
+  }
+
+  const shapedText = shapeTextForExpressiveNarration(normalizedText);
+  const chunks = splitIntoFastSameVoiceChunks(shapedText);
+  const { voiceName, locale } = VOICE_MAP[voice];
+  const prosody = buildParagraphProsody(shapedText, voice, style, isHeading);
+  const cacheKey = getCacheKey(voice, style, isHeading, normalizedText);
+
+  return {
+    cacheKey,
+    normalizedText,
+    chunks,
+    voiceName,
+    locale,
+    prosody,
+  };
+}
+
+/**
+ * Synthesizes a single <= 165-char chunk with full retry resilience and generous 14s timeout
+ * so audio is never truncated mid-sentence.
+ */
+async function synthesizeChunkWithRetry(
+  text: string,
+  voiceName: string,
+  locale: string,
+  prosody: { rate: string; pitch: string; volume: string },
+  streamCallbacks?: {
+    onFirstChunk: (firstChunk: Buffer) => void;
+    onChunk: (chunk: Buffer) => void;
+  },
 ): Promise<Buffer> {
-  const cleanText = cleanRunTextForVoice(run.text);
-  const runKey = getRunCacheKey(run, voice, cleanText);
+  const escapedText = escapeXmlForSsml(text);
+  const formats = [
+    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
+    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+  ];
 
-  const cachedRun = getRunFromCache(runKey);
-  if (cachedRun) return cachedRun;
+  let lastError: unknown;
 
-  // Deduplicate identical runs appearing multiple times in the same paragraph (e.g. "Dale Carnegie")
-  const existingRunPromise = inFlightRunSynth.get(runKey);
-  if (existingRunPromise) return existingRunPromise;
-
-  const runPromise = withSocketSlot(async () => {
-    const cachedAgain = getRunFromCache(runKey);
-    if (cachedAgain) return cachedAgain;
-
-    const { voiceName, locale } = VOICE_MAP[run.lang][voice];
-    const escapedText = escapeXmlForSsml(cleanText);
-    const prosodyOptions = {
-      rate: run.rate,
-      pitch: run.pitch,
-      volume: run.volume,
-    };
-
-    const formats = [
-      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    ];
-
-    let lastError: unknown;
-
-    for (let attempt = 0; attempt < formats.length; attempt++) {
-      const client = new MsEdgeTTS({
-        connectionTimeoutMs: 3500,
-        synthesisTimeoutMs: 6500,
+  for (let attempt = 0; attempt < formats.length; attempt++) {
+    const client = new MsEdgeTTS({
+      connectionTimeoutMs: 4500,
+      synthesisTimeoutMs: 14000,
+    });
+    let emittedAny = false;
+    try {
+      await client.setMetadata(voiceName, formats[attempt], {
+        voiceLocale: locale,
       });
-      try {
-        await client.setMetadata(voiceName, formats[attempt], {
-          voiceLocale: locale,
-        });
-        const { audioStream } =
-          attempt < 4
-            ? client.toStream(escapedText, prosodyOptions)
-            : client.toStream(escapedText);
-        const chunks: Buffer[] = [];
-        for await (const chunk of audioStream) {
-          chunks.push(Buffer.from(chunk));
-        }
-        const buffer = Buffer.concat(chunks);
-        client.close();
-        if (buffer.length > 0) {
-          setRunInCache(runKey, buffer);
-          return buffer;
-        }
-        throw new Error("EMPTY_NEURAL_AUDIO");
-      } catch (err) {
-        lastError = err;
-        try {
-          client.close();
-        } catch {
-          // Ignore close error
-        }
-        if (attempt < formats.length - 1) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, 140 + attempt * 140),
-          );
+      const { audioStream } =
+        attempt < 4
+          ? client.toStream(escapedText, prosody)
+          : client.toStream(escapedText);
+
+      const parts: Buffer[] = [];
+      for await (const rawChunk of audioStream) {
+        const buf = Buffer.from(rawChunk);
+        if (buf.length > 0) {
+          parts.push(buf);
+          if (streamCallbacks) {
+            if (!emittedAny) {
+              emittedAny = true;
+              streamCallbacks.onFirstChunk(buf);
+            } else {
+              streamCallbacks.onChunk(buf);
+            }
+          }
         }
       }
+
+      client.close();
+      const combined = Buffer.concat(parts);
+      if (combined.length > 0) {
+        return combined;
+      }
+      throw new Error("EMPTY_NEURAL_AUDIO");
+    } catch (err) {
+      lastError = err;
+      try {
+        client.close();
+      } catch {
+        // Ignore close error
+      }
+      // Once bytes have been streamed to the caller, don't write a duplicate stream
+      if (emittedAny) {
+        throw err;
+      }
+      if (attempt < formats.length - 1) {
+        await new Promise((r) => setTimeout(r, 180 + attempt * 160));
+      }
     }
-
-    throw lastError;
-  });
-
-  inFlightRunSynth.set(runKey, runPromise);
-  try {
-    return await runPromise;
-  } finally {
-    inFlightRunSynth.delete(runKey);
   }
+
+  throw lastError;
 }
 
 export interface NeuralTtsResult {
@@ -233,9 +350,8 @@ export interface NeuralTtsResult {
 }
 
 /**
- * Normalizes text, shapes human audiobook phrasing & breathing pauses, applies per-sentence
- * emotional prosody, routes embedded English phrases to native English Neural voices,
- * synthesizes runs concurrently (2-socket pool with run dedupe), and stitches clean MP3 audio.
+ * Buffered synthesis for POST prefetch/caching endpoints.
+ * Speaks the entire paragraph in ONE consistent voice across parallel short chunks.
  */
 export async function synthesizeNeuralSpeech(
   rawText: string,
@@ -243,75 +359,156 @@ export async function synthesizeNeuralSpeech(
   style: NeuralReadingStyle = "warm",
   isHeading = false,
 ): Promise<NeuralTtsResult> {
-  const normalizedText = normalizeTextForSpeech(rawText);
-  if (!normalizedText) {
-    throw new Error("EMPTY_TEXT");
-  }
-  if (normalizedText.length > 2600) {
-    throw new Error("TEXT_TOO_LONG");
-  }
+  const payload = preparePayload(rawText, voice, style, isHeading);
 
-  const cacheKey = getCacheKey(voice, style, isHeading, normalizedText);
-  const cached = getFromCache(cacheKey);
+  const cached = getFromCache(payload.cacheKey);
   if (cached) {
     return {
       buffer: cached.buffer,
       mimeType: cached.mimeType,
-      normalizedText,
+      normalizedText: payload.normalizedText,
       cached: true,
     };
   }
 
-  const existing = inFlightServerSynth.get(cacheKey);
+  const existing = inFlightServerSynth.get(payload.cacheKey);
   if (existing) {
     const buffer = await existing;
     return {
       buffer,
       mimeType: "audio/mpeg",
-      normalizedText,
+      normalizedText: payload.normalizedText,
       cached: false,
     };
   }
 
-  const runs = buildExpressiveNeuralRuns(rawText, voice, style, isHeading).filter(
-    (r) => r.text.trim().length > 0,
-  );
-  if (runs.length === 0) {
-    throw new Error("EMPTY_TEXT");
-  }
-
   const promise = (async () => {
-    // Launch all runs through the bounded 2-socket semaphore + per-run deduplication,
-    // preserving exact original playback order when concatenating.
     const rawBuffers = await Promise.all(
-      runs.map((run) => synthesizeSingleRun(run, voice)),
+      payload.chunks.map((chunk) =>
+        synthesizeChunkWithRetry(
+          chunk.text,
+          payload.voiceName,
+          payload.locale,
+          payload.prosody,
+        ),
+      ),
     );
 
-    const audioBuffers = rawBuffers.map((buf, idx) => {
+    const stitched = rawBuffers.map((buf, idx) => {
       const isLast = idx === rawBuffers.length - 1;
       return isLast
         ? buf
-        : trimTrailingMp3SilenceForJoin(buf, runs[idx].endsSentence);
+        : trimTrailingMp3SilenceForJoin(buf, payload.chunks[idx].endsSentence);
     });
 
-    const combined = Buffer.concat(audioBuffers);
+    const combined = Buffer.concat(stitched);
     if (combined.length === 0) {
       throw new Error("EMPTY_NEURAL_AUDIO");
     }
-    setInCache(cacheKey, combined, "audio/mpeg");
+    setInCache(payload.cacheKey, combined, "audio/mpeg");
     return combined;
   })();
 
-  inFlightServerSynth.set(cacheKey, promise);
+  inFlightServerSynth.set(payload.cacheKey, promise);
   try {
     const buffer = await promise;
     return {
       buffer,
       mimeType: "audio/mpeg",
-      normalizedText,
+      normalizedText: payload.normalizedText,
       cached: false,
     };
   } finally {
-    inFlightServerSynth.delete(cacheKey);
+    inFlightServerSynth.delete(payload.cacheKey);
+  }
+}
+
+/**
+ * Progressive streaming synthesis for GET /api/tts-neural:
+ * - Streams Chunk 0 live to <audio> as soon as the first audio packet arrives!
+ * - Simultaneously synthesizes Chunks 1..N in parallel in the same voice and appends them seamlessly!
+ * - Caches the full concatenated MP3 in RAM for instant 0ms replay & voice-switch hits.
+ */
+export async function streamNeuralSpeech(
+  rawText: string,
+  voice: VoiceGender,
+  style: NeuralReadingStyle,
+  isHeading: boolean,
+  callbacks: {
+    onHeadersReady: () => void;
+    onChunk: (chunk: Buffer) => void;
+  },
+): Promise<{ startedStreaming: boolean }> {
+  const payload = preparePayload(rawText, voice, style, isHeading);
+
+  const cached = getFromCache(payload.cacheKey);
+  if (cached) {
+    callbacks.onHeadersReady();
+    callbacks.onChunk(cached.buffer);
+    return { startedStreaming: true };
+  }
+
+  const existing = inFlightServerSynth.get(payload.cacheKey);
+  if (existing) {
+    const buffer = await existing;
+    callbacks.onHeadersReady();
+    callbacks.onChunk(buffer);
+    return { startedStreaming: true };
+  }
+
+  let startedStreaming = false;
+  const remainingPromises = payload.chunks.slice(1).map((chunk) =>
+    synthesizeChunkWithRetry(
+      chunk.text,
+      payload.voiceName,
+      payload.locale,
+      payload.prosody,
+    ),
+  );
+
+  try {
+    const firstBuf = await synthesizeChunkWithRetry(
+      payload.chunks[0].text,
+      payload.voiceName,
+      payload.locale,
+      payload.prosody,
+      {
+        onFirstChunk: (firstPacket) => {
+          startedStreaming = true;
+          callbacks.onHeadersReady();
+          callbacks.onChunk(firstPacket);
+        },
+        onChunk: (packet) => {
+          callbacks.onChunk(packet);
+        },
+      },
+    );
+
+    const allBuffers: Buffer[] = [firstBuf];
+    for (let i = 0; i < remainingPromises.length; i++) {
+      const nextBuf = await remainingPromises[i];
+      const isLast = i === remainingPromises.length - 1;
+      const chunkMeta = payload.chunks[i + 1];
+      const readyBuf = isLast
+        ? nextBuf
+        : trimTrailingMp3SilenceForJoin(nextBuf, chunkMeta.endsSentence);
+      callbacks.onChunk(readyBuf);
+      allBuffers.push(readyBuf);
+    }
+
+    const combined = Buffer.concat(allBuffers);
+    if (combined.length > 0) {
+      setInCache(payload.cacheKey, combined, "audio/mpeg");
+    }
+    return { startedStreaming: true };
+  } catch (err) {
+    // Prevent unhandled rejections on remaining background chunk promises
+    for (const p of remainingPromises) {
+      p.catch(() => {});
+    }
+    if (startedStreaming) {
+      return { startedStreaming: true };
+    }
+    throw err;
   }
 }
