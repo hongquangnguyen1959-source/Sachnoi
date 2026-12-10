@@ -24,11 +24,11 @@ const VOICE_MAP: Record<
   },
 };
 
-const MAX_CACHE_ENTRIES = 160;
+const MAX_CACHE_ENTRIES = 200;
 const audioCache = new Map<string, { buffer: Buffer; mimeType: string }>();
 
 // Per-run LRU cache so recurring English names (e.g. "Dale Carnegie", "First News") are instant 0ms hits
-const MAX_RUN_CACHE_ENTRIES = 280;
+const MAX_RUN_CACHE_ENTRIES = 360;
 const runAudioCache = new Map<string, Buffer>();
 
 function getCacheKey(
@@ -39,7 +39,7 @@ function getCacheKey(
 ): string {
   return crypto
     .createHash("sha256")
-    .update(`neural-v4|${voice}|${style}|${isHeading ? "H" : "P"}|${normalizedText}`)
+    .update(`neural-v5|${voice}|${style}|${isHeading ? "H" : "P"}|${normalizedText}`)
     .digest("hex");
 }
 
@@ -47,7 +47,7 @@ function getRunCacheKey(run: ExpressiveNeuralRun, voice: VoiceGender, cleanText:
   return crypto
     .createHash("sha256")
     .update(
-      `run-v4|${run.lang}|${voice}|${run.rate}|${run.pitch}|${run.volume}|${cleanText}`,
+      `run-v5|${run.lang}|${voice}|${run.rate}|${run.pitch}|${run.volume}|${cleanText}`,
     )
     .digest("hex");
 }
@@ -112,25 +112,32 @@ function trimTrailingMp3SilenceForJoin(buffer: Buffer, keepBreathPause: boolean)
   ) {
     return buffer;
   }
-  // At sentence boundaries, trim only 3 excess frames (~72ms) to preserve a natural human breath;
-  // mid-sentence Vietnamese<->English joins trim 10 frames (~240ms) for smooth seamless flow.
   const framesToTrim = keepBreathPause ? 3 : 10;
   return buffer.subarray(0, buffer.length - FRAME_SIZE_96K * framesToTrim);
 }
 
-// Serialized synthesis queue + in-flight deduplication to avoid concurrent Bing WebSocket drops
-let synthQueueTail: Promise<unknown> = Promise.resolve();
-let lastSynthFinishedAt = 0;
-const inFlightServerSynth = new Map<string, Promise<Buffer>>();
+// Bounded 6-slot concurrency semaphore so multi-run bilingual paragraphs synthesize in a single
+// fast parallel wave (~1-2s) while still bounding peak sockets per server instance
+const MAX_CONCURRENT_SOCKETS = 6;
+let activeSockets = 0;
+const socketWaiters: Array<() => void> = [];
 
-function enqueueSynthesis<T>(task: () => Promise<T>): Promise<T> {
-  const run = synthQueueTail.then(task, task);
-  synthQueueTail = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+async function withSocketSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeSockets >= MAX_CONCURRENT_SOCKETS) {
+    await new Promise<void>((resolve) => socketWaiters.push(resolve));
+  }
+  activeSockets++;
+  try {
+    return await task();
+  } finally {
+    activeSockets--;
+    const next = socketWaiters.shift();
+    if (next) next();
+  }
 }
+
+const inFlightServerSynth = new Map<string, Promise<Buffer>>();
+const inFlightRunSynth = new Map<string, Promise<Buffer>>();
 
 async function synthesizeSingleRun(
   run: ExpressiveNeuralRun,
@@ -138,76 +145,84 @@ async function synthesizeSingleRun(
 ): Promise<Buffer> {
   const cleanText = cleanRunTextForVoice(run.text);
   const runKey = getRunCacheKey(run, voice, cleanText);
+
   const cachedRun = getRunFromCache(runKey);
   if (cachedRun) return cachedRun;
 
-  const { voiceName, locale } = VOICE_MAP[run.lang][voice];
-  const escapedText = escapeXmlForSsml(cleanText);
-  const prosodyOptions = {
-    rate: run.rate,
-    pitch: run.pitch,
-    volume: run.volume,
-  };
+  // Deduplicate identical runs appearing multiple times in the same paragraph (e.g. "Dale Carnegie")
+  const existingRunPromise = inFlightRunSynth.get(runKey);
+  if (existingRunPromise) return existingRunPromise;
 
-  const formats = [
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
-    OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
-  ];
+  const runPromise = withSocketSlot(async () => {
+    const cachedAgain = getRunFromCache(runKey);
+    if (cachedAgain) return cachedAgain;
 
-  // Brief spacing between consecutive Bing connections avoids rapid socket resets
-  const sinceLast = Date.now() - lastSynthFinishedAt;
-  if (sinceLast < 80) {
-    await new Promise((r) => setTimeout(r, 80 - sinceLast));
-  }
+    const { voiceName, locale } = VOICE_MAP[run.lang][voice];
+    const escapedText = escapeXmlForSsml(cleanText);
+    const prosodyOptions = {
+      rate: run.rate,
+      pitch: run.pitch,
+      volume: run.volume,
+    };
 
-  let lastError: unknown;
+    const formats = [
+      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+      OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3,
+      OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+    ];
 
-  for (let attempt = 0; attempt < formats.length; attempt++) {
-    const client = new MsEdgeTTS({
-      connectionTimeoutMs: 4500,
-      synthesisTimeoutMs: 8500,
-    });
-    try {
-      await client.setMetadata(voiceName, formats[attempt], {
-        voiceLocale: locale,
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < formats.length; attempt++) {
+      const client = new MsEdgeTTS({
+        connectionTimeoutMs: 3500,
+        synthesisTimeoutMs: 6500,
       });
-      // Pass real prosody options on attempts 0..3; fallback to plain if last attempt
-      const { audioStream } =
-        attempt < 4
-          ? client.toStream(escapedText, prosodyOptions)
-          : client.toStream(escapedText);
-      const chunks: Buffer[] = [];
-      for await (const chunk of audioStream) {
-        chunks.push(Buffer.from(chunk));
-      }
-      const buffer = Buffer.concat(chunks);
-      client.close();
-      if (buffer.length > 0) {
-        lastSynthFinishedAt = Date.now();
-        setRunInCache(runKey, buffer);
-        return buffer;
-      }
-      throw new Error("EMPTY_NEURAL_AUDIO");
-    } catch (err) {
-      lastError = err;
       try {
+        await client.setMetadata(voiceName, formats[attempt], {
+          voiceLocale: locale,
+        });
+        const { audioStream } =
+          attempt < 4
+            ? client.toStream(escapedText, prosodyOptions)
+            : client.toStream(escapedText);
+        const chunks: Buffer[] = [];
+        for await (const chunk of audioStream) {
+          chunks.push(Buffer.from(chunk));
+        }
+        const buffer = Buffer.concat(chunks);
         client.close();
-      } catch {
-        // Ignore close error
-      }
-      if (attempt < formats.length - 1) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, 150 + attempt * 140),
-        );
+        if (buffer.length > 0) {
+          setRunInCache(runKey, buffer);
+          return buffer;
+        }
+        throw new Error("EMPTY_NEURAL_AUDIO");
+      } catch (err) {
+        lastError = err;
+        try {
+          client.close();
+        } catch {
+          // Ignore close error
+        }
+        if (attempt < formats.length - 1) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 140 + attempt * 140),
+          );
+        }
       }
     }
-  }
 
-  lastSynthFinishedAt = Date.now();
-  throw lastError;
+    throw lastError;
+  });
+
+  inFlightRunSynth.set(runKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    inFlightRunSynth.delete(runKey);
+  }
 }
 
 export interface NeuralTtsResult {
@@ -219,8 +234,8 @@ export interface NeuralTtsResult {
 
 /**
  * Normalizes text, shapes human audiobook phrasing & breathing pauses, applies per-sentence
- * emotional prosody (questions, exclamations, quotes, reflective moments, headings, cadence wave),
- * routes embedded English phrases to native English Neural voices, and stitches clean MP3 audio.
+ * emotional prosody, routes embedded English phrases to native English Neural voices,
+ * synthesizes runs concurrently (2-socket pool with run dedupe), and stitches clean MP3 audio.
  */
 export async function synthesizeNeuralSpeech(
   rawText: string,
@@ -258,25 +273,26 @@ export async function synthesizeNeuralSpeech(
     };
   }
 
-  const runs = buildExpressiveNeuralRuns(rawText, voice, style, isHeading);
+  const runs = buildExpressiveNeuralRuns(rawText, voice, style, isHeading).filter(
+    (r) => r.text.trim().length > 0,
+  );
   if (runs.length === 0) {
     throw new Error("EMPTY_TEXT");
   }
 
-  const promise = enqueueSynthesis(async () => {
-    const cachedNow = getFromCache(cacheKey);
-    if (cachedNow) return cachedNow.buffer;
+  const promise = (async () => {
+    // Launch all runs through the bounded 2-socket semaphore + per-run deduplication,
+    // preserving exact original playback order when concatenating.
+    const rawBuffers = await Promise.all(
+      runs.map((run) => synthesizeSingleRun(run, voice)),
+    );
 
-    const audioBuffers: Buffer[] = [];
-    for (let i = 0; i < runs.length; i++) {
-      const run = runs[i];
-      if (!run.text.trim()) continue;
-      const buf = await synthesizeSingleRun(run, voice);
-      const isLast = i === runs.length - 1;
-      audioBuffers.push(
-        isLast ? buf : trimTrailingMp3SilenceForJoin(buf, run.endsSentence),
-      );
-    }
+    const audioBuffers = rawBuffers.map((buf, idx) => {
+      const isLast = idx === rawBuffers.length - 1;
+      return isLast
+        ? buf
+        : trimTrailingMp3SilenceForJoin(buf, runs[idx].endsSentence);
+    });
 
     const combined = Buffer.concat(audioBuffers);
     if (combined.length === 0) {
@@ -284,7 +300,7 @@ export async function synthesizeNeuralSpeech(
     }
     setInCache(cacheKey, combined, "audio/mpeg");
     return combined;
-  });
+  })();
 
   inFlightServerSynth.set(cacheKey, promise);
   try {

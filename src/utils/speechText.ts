@@ -860,15 +860,23 @@ export function buildExpressiveNeuralRuns(
     }
 
     const bilingualParts = splitNeuralBilingualRuns(sentence);
+    const hasEmbeddedEnglish =
+      bilingualParts.length > 1 && bilingualParts.some((p) => p.lang === "en");
+
     for (let pIdx = 0; pIdx < bilingualParts.length; pIdx++) {
       const part = bilingualParts[pIdx];
       const isLastPartOfSentence = pIdx === bilingualParts.length - 1;
-      // English voices sound best with slightly gentler pitch shift than Vietnamese voices
+      // Keep embedded English phrases at consistent style-base prosody so repeated names
+      // (e.g. "Dale Carnegie", "First News") hit the server run cache instantaneously (0ms)
+      const isEmbeddedEn = hasEmbeddedEnglish && part.lang === "en";
+      const effRateDelta = isEmbeddedEn ? 0 : rateDelta;
+      const effPitchDelta = isEmbeddedEn ? 0 : pitchDelta;
+      const effVolDelta = isEmbeddedEn ? 0 : volDelta;
       const langPitchScale = part.lang === "en" ? 0.7 : 1.0;
 
-      const rate = formatSignedPercent(baseRate + rateDelta);
-      const pitch = formatSignedHz((basePitch + pitchDelta) * langPitchScale);
-      const volume = formatSignedPercent(baseVolume + volDelta);
+      const rate = formatSignedPercent(baseRate + effRateDelta);
+      const pitch = formatSignedHz((basePitch + effPitchDelta) * langPitchScale);
+      const volume = formatSignedPercent(baseVolume + effVolDelta);
 
       const prev = runs[runs.length - 1];
       // Merge consecutive runs when language AND prosody match to keep synthesis fast and smooth

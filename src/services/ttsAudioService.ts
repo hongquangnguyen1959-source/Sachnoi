@@ -14,7 +14,7 @@ export class TtsApiError extends Error {
   }
 }
 
-const MAX_CLIENT_CACHE = 160;
+const MAX_CLIENT_CACHE = 220;
 const audioUrlCache = new Map<string, string>();
 const inFlightRequests = new Map<string, Promise<string>>();
 
@@ -24,7 +24,7 @@ function makeKey(
   style: ReadingStyle,
   isHeading = false,
 ): string {
-  return `neural-v4::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
+  return `neural-v5::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
 }
 
 function storeCachedUrl(key: string, objectUrl: string): void {
@@ -57,6 +57,73 @@ export function getCachedNarrationUrlSync(
   return hit;
 }
 
+async function fetchAudioBlobWithRetry(
+  text: string,
+  voice: VoiceGender,
+  style: ReadingStyle,
+  isHeading: boolean,
+): Promise<Blob> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch("/api/tts-neural", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice, style, isHeading }),
+      });
+
+      if (!res.ok) {
+        let message = "Không thể tạo âm thanh cho đoạn văn này.";
+        let code = "NEURAL_TTS_ERROR";
+        try {
+          const errJson = (await res.json()) as { error?: string; code?: string };
+          if (errJson?.error) message = errJson.error;
+          if (errJson?.code) code = errJson.code;
+        } catch {
+          // Fallback message
+        }
+        // Only retry transient server/network failures (5xx)
+        if (res.status >= 500 && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        throw new TtsApiError(message, code);
+      }
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!contentType.includes("audio/")) {
+        throw new TtsApiError(
+          "Máy chủ giọng đọc chưa phản hồi đúng định dạng âm thanh. Vui lòng thử lại.",
+          "NEURAL_TTS_ERROR",
+        );
+      }
+
+      const blob = await res.blob();
+      if (blob.size < 100) {
+        throw new TtsApiError(
+          "Dữ liệu âm thanh trả về bị trống. Vui lòng thử lại.",
+          "NEURAL_TTS_ERROR",
+        );
+      }
+      return blob;
+    } catch (err) {
+      lastError = err;
+      if (err instanceof TtsApiError && err.code !== "NEURAL_TTS_ERROR") {
+        throw err;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Fetches or retrieves narration audio from RAM cache -> IndexedDB -> shared in-flight network request.
+ * Notice: underlying network fetches are NOT aborted on caller cancellation so completed prefetches
+ * always populate cache for instant future playback.
+ */
 export async function fetchNarrationAudioUrl(
   text: string,
   voice: VoiceGender,
@@ -83,66 +150,51 @@ export async function fetchNarrationAudioUrl(
     return objectUrl;
   }
 
-  // 3. Deduplicate concurrent in-flight calls
-  const existingPromise = inFlightRequests.get(key);
-  if (existingPromise) {
-    return existingPromise;
-  }
+  // 3. Deduplicate concurrent in-flight calls (never abort shared work)
+  let requestPromise = inFlightRequests.get(key);
+  if (!requestPromise) {
+    requestPromise = (async () => {
+      const blob = await fetchAudioBlobWithRetry(text, voice, style, isHeading);
+      void saveCachedAudioBlob(key, blob);
+      const objectUrl = URL.createObjectURL(blob);
+      storeCachedUrl(key, objectUrl);
+      return objectUrl;
+    })();
 
-  const requestPromise = (async () => {
-    const res = await fetch("/api/tts-neural", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice, style, isHeading }),
-      signal: options?.signal,
+    inFlightRequests.set(key, requestPromise);
+    requestPromise.finally(() => {
+      inFlightRequests.delete(key);
     });
-
-    if (!res.ok) {
-      let message = "Không thể tạo âm thanh cho đoạn văn này.";
-      let code = "NEURAL_TTS_ERROR";
-      try {
-        const errJson = (await res.json()) as { error?: string; code?: string };
-        if (errJson?.error) message = errJson.error;
-        if (errJson?.code) code = errJson.code;
-      } catch {
-        // Fallback message
-      }
-      throw new TtsApiError(message, code);
-    }
-
-    const contentType = res.headers.get("content-type") || "";
-    if (!contentType.includes("audio/")) {
-      throw new TtsApiError(
-        "Máy chủ giọng đọc chưa phản hồi đúng định dạng âm thanh. Vui lòng thử lại hoặc triển khai lại bản cập nhật mới.",
-        "NEURAL_TTS_ERROR",
-      );
-    }
-
-    const blob = await res.blob();
-    if (blob.size < 100) {
-      throw new TtsApiError(
-        "Dữ liệu âm thanh trả về bị trống. Vui lòng thử lại.",
-        "NEURAL_TTS_ERROR",
-      );
-    }
-    void saveCachedAudioBlob(key, blob);
-    const objectUrl = URL.createObjectURL(blob);
-    storeCachedUrl(key, objectUrl);
-    return objectUrl;
-  })();
-
-  inFlightRequests.set(key, requestPromise);
-
-  try {
-    return await requestPromise;
-  } finally {
-    inFlightRequests.delete(key);
   }
+
+  if (!options?.signal) {
+    return requestPromise;
+  }
+
+  // Race against caller abort signal without cancelling the shared background fetch
+  if (options.signal.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    options.signal!.addEventListener("abort", onAbort, { once: true });
+    requestPromise!.then(
+      (url) => {
+        options.signal!.removeEventListener("abort", onAbort);
+        resolve(url);
+      },
+      (err) => {
+        options.signal!.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
- * Sequentially prefetches upcoming segments one-by-one so the server queue stays healthy
- * while always keeping 3 segments pre-buffered ahead of playback.
+ * Concurrently prefetches upcoming segments (2 workers in parallel) so Vercel serverless functions
+ * synthesize N+1 and N+2 simultaneously while keeping up to 6 paragraphs pre-buffered ahead.
  */
 export async function prefetchNarrationQueue(
   items: Array<{ index: number; text: string; isHeading?: boolean }>,
@@ -150,31 +202,42 @@ export async function prefetchNarrationQueue(
   style: ReadingStyle,
   options?: {
     signal?: AbortSignal;
+    concurrency?: number;
     onItemReady?: (index: number, url: string) => void;
   },
 ): Promise<void> {
-  for (const item of items) {
-    if (options?.signal?.aborted) return;
-    try {
-      const existing = getCachedNarrationUrlSync(
-        item.text,
-        voice,
-        style,
-        item.isHeading,
-      );
-      if (existing) {
-        options?.onItemReady?.(item.index, existing);
-        continue;
-      }
-      const url = await fetchNarrationAudioUrl(item.text, voice, style, {
-        isHeading: item.isHeading,
-      });
+  if (items.length === 0) return;
+
+  const concurrency = Math.max(1, Math.min(options?.concurrency ?? 2, items.length));
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < items.length) {
       if (options?.signal?.aborted) return;
-      options?.onItemReady?.(item.index, url);
-    } catch {
-      // Silent prefetch failure; active playback will retry cleanly on demand
+      const item = items[cursor++];
+      try {
+        const existing = getCachedNarrationUrlSync(
+          item.text,
+          voice,
+          style,
+          item.isHeading,
+        );
+        if (existing) {
+          options?.onItemReady?.(item.index, existing);
+          continue;
+        }
+        const url = await fetchNarrationAudioUrl(item.text, voice, style, {
+          isHeading: item.isHeading,
+        });
+        if (options?.signal?.aborted) return;
+        options?.onItemReady?.(item.index, url);
+      } catch {
+        // Silent prefetch failure; active playback retries cleanly on demand
+      }
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
 }
 
 export async function downloadSegmentAudio(
