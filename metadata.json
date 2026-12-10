@@ -1,0 +1,6 @@
+{
+  "name": "Văn Thanh — Sách Nói PDF",
+  "description": "Ứng dụng đọc sách nói từ tệp PDF với hai giọng đọc nam và nữ tự nhiên, tùy chỉnh tốc độ đọc linh hoạt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
