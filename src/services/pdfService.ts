@@ -2,10 +2,12 @@ import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { BookItem, BookSegment } from "../types";
 import {
+  canonicalRunningHeaderKey,
   collapseSpacedLetters,
   rebalanceSentenceSegments,
   repairBrokenVietnameseWords,
   splitParagraphByCompleteSentences,
+  stripRepeatingRunningHeaders,
 } from "../utils/speechText";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -18,12 +20,32 @@ interface PdfTextItem {
   hasEOL?: boolean;
 }
 
+interface PdfLineGroup {
+  y: number;
+  height: number;
+  endX: number;
+  hasPosition: boolean;
+  text: string;
+}
+
+const GENERIC_PDF_TITLE_RE =
+  /^(?:untitled|document|noname|no\s*name|microsoft\s*word|word\s*document|slide|book|ebook|pdf)(?:\s*\d*)?$/i;
+
 function cleanFileNameTitle(fileName: string): string {
   return fileName
     .replace(/\.pdf$/i, "")
     .replace(/[_-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function cleanExtractedLineText(raw: string): string {
+  return repairBrokenVietnameseWords(
+    collapseSpacedLetters(raw.replace(/[©®™]/g, ""))
+      .replace(/\s+([,.;:!?])/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 }
 
 function isLikelyHeading(line: string): boolean {
@@ -47,17 +69,9 @@ function splitParagraphIntoChunks(paragraph: string, maxChars = 420): string[] {
   return splitParagraphByCompleteSentences(paragraph, maxChars, 950);
 }
 
-function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: string; isHeading: boolean }> {
-  interface LineGroup {
-    y: number;
-    height: number;
-    endX: number;
-    hasPosition: boolean;
-    text: string;
-  }
-
-  const lines: LineGroup[] = [];
-  let currentLine: LineGroup | null = null;
+function groupTextItemsIntoLines(items: PdfTextItem[]): PdfLineGroup[] {
+  const lines: PdfLineGroup[] = [];
+  let currentLine: PdfLineGroup | null = null;
 
   for (const item of items) {
     const text = item.str;
@@ -122,12 +136,65 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
     lines.push(currentLine);
   }
 
+  return lines;
+}
+
+function isMarginBandLine(
+  line: PdfLineGroup,
+  lineIdx: number,
+  totalLines: number,
+  pageHeight: number,
+  cleanText: string,
+): boolean {
+  if (pageHeight > 0 && (line.y >= pageHeight * 0.85 || line.y <= pageHeight * 0.15)) {
+    return true;
+  }
+  const isEdgeLine = lineIdx < 2 || lineIdx >= totalLines - 2;
+  if (isEdgeLine && (isLikelyHeading(cleanText) || (cleanText.length <= 75 && !/[.!?…]$/.test(cleanText)))) {
+    return true;
+  }
+  return false;
+}
+
+function extractParagraphsFromLines(
+  lines: PdfLineGroup[],
+  pageHeight: number,
+  runningMarginKeys: Set<string>,
+): Array<{ text: string; isHeading: boolean }> {
   if (lines.length === 0) return [];
+
+  // Filter out detected repeating running headers/footers sitting in top/bottom margins
+  // BEFORE calculating paragraph gaps and assembling paragraphs, so they never break prose.
+  const filteredLines: PdfLineGroup[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const cleanText = cleanExtractedLineText(line.text);
+    if (!cleanText) continue;
+
+    // Skip isolated page numbers/markers like "Trang 12", "43", "- 43 -"
+    if (/^[-–—|·•\s]*(?:(?:trang|tr\.?|page|p\.?)\s*)?\d{1,4}(?:\s*[/\\-]\s*\d{1,4})?[-–—|·•\s]*$/i.test(cleanText)) {
+      continue;
+    }
+
+    if (
+      runningMarginKeys.size > 0 &&
+      isMarginBandLine(line, i, lines.length, pageHeight, cleanText)
+    ) {
+      const key = canonicalRunningHeaderKey(cleanText);
+      if (key && runningMarginKeys.has(key)) {
+        continue;
+      }
+    }
+
+    filteredLines.push(line);
+  }
+
+  if (filteredLines.length === 0) return [];
 
   // Calculate typical vertical line spacing to detect paragraph breaks
   const gaps: number[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const gap = Math.abs(lines[i - 1].y - lines[i].y);
+  for (let i = 1; i < filteredLines.length; i++) {
+    const gap = Math.abs(filteredLines[i - 1].y - filteredLines[i].y);
     if (gap > 2 && gap < 60) gaps.push(gap);
   }
   gaps.sort((a, b) => a - b);
@@ -136,19 +203,10 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
 
   const paragraphs: Array<{ text: string; isHeading: boolean }> = [];
   let buffer = "";
-  let prevLine: LineGroup | null = null;
-
-  const cleanExtractedText = (raw: string): string =>
-    repairBrokenVietnameseWords(
-      collapseSpacedLetters(raw.replace(/[©®™]/g, ""))
-        .replace(/\s+([,.;:!?])/g, "$1")
-        .replace(/\s+/g, " ")
-        .trim(),
-    );
+  let prevLine: PdfLineGroup | null = null;
 
   const flushBuffer = () => {
-    const normalized = cleanExtractedText(buffer);
-    // Skip standalone page numbers
+    const normalized = cleanExtractedLineText(buffer);
     if (normalized && !/^\d{1,4}$/.test(normalized)) {
       paragraphs.push({
         text: normalized,
@@ -158,12 +216,9 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
     buffer = "";
   };
 
-  for (const line of lines) {
-    const lineText = cleanExtractedText(line.text);
+  for (const line of filteredLines) {
+    const lineText = cleanExtractedLineText(line.text);
     if (!lineText) continue;
-
-    // Skip isolated page headers/footers like "Trang 12" or bare numbers
-    if (/^(trang\s*)?\d{1,4}$/i.test(lineText)) continue;
 
     const lineIsHeading = isLikelyHeading(lineText);
     const verticalGap = prevLine ? Math.abs(prevLine.y - line.y) : 0;
@@ -246,7 +301,11 @@ export async function parsePdfFile(
   try {
     const meta = await pdfDoc.getMetadata();
     const info = meta?.info as Record<string, unknown> | undefined;
-    if (typeof info?.Title === "string" && info.Title.trim().length > 2) {
+    if (
+      typeof info?.Title === "string" &&
+      info.Title.trim().length > 2 &&
+      !GENERIC_PDF_TITLE_RE.test(info.Title.trim())
+    ) {
       title = repairBrokenVietnameseWords(info.Title.trim());
     }
     if (typeof info?.Author === "string" && info.Author.trim().length > 1) {
@@ -258,11 +317,14 @@ export async function parsePdfFile(
 
   const coverUrl = await renderCoverThumbnail(pdfDoc);
   const bookId = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const segments: BookSegment[] = [];
+
+  // Phase 1: Extract grouped lines + page height for every page
+  const extractedPages: Array<{ pageNum: number; pageHeight: number; lines: PdfLineGroup[] }> = [];
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
     onProgress?.(pageNum, totalPages);
     const page = await pdfDoc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1 });
     const textContent = await page.getTextContent();
     const rawItems: PdfTextItem[] = [];
     for (const item of textContent.items) {
@@ -276,8 +338,46 @@ export async function parsePdfFile(
         });
       }
     }
+    extractedPages.push({
+      pageNum,
+      pageHeight: viewport.height,
+      lines: groupTextItemsIntoLines(rawItems),
+    });
+  }
 
-    const paragraphs = extractParagraphsFromTextItems(rawItems);
+  await loadingTask.destroy();
+
+  // Phase 2: Detect repeating running headers/footers in top/bottom margins across pages
+  const runningMarginKeys = new Set<string>();
+  if (totalPages >= 4) {
+    const marginKeyPages = new Map<string, Set<number>>();
+    for (const { pageNum, pageHeight, lines } of extractedPages) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const cleanText = cleanExtractedLineText(line.text);
+        if (!cleanText) continue;
+        if (!isMarginBandLine(line, i, lines.length, pageHeight, cleanText)) continue;
+        const key = canonicalRunningHeaderKey(cleanText);
+        if (!key) continue;
+        let pages = marginKeyPages.get(key);
+        if (!pages) {
+          pages = new Set<number>();
+          marginKeyPages.set(key, pages);
+        }
+        pages.add(pageNum);
+      }
+    }
+    for (const [key, pages] of marginKeyPages.entries()) {
+      if (pages.size >= 3) {
+        runningMarginKeys.add(key);
+      }
+    }
+  }
+
+  // Phase 3: Assemble clean paragraphs & reading segments
+  const segments: BookSegment[] = [];
+  for (const { pageNum, pageHeight, lines } of extractedPages) {
+    const paragraphs = extractParagraphsFromLines(lines, pageHeight, runningMarginKeys);
     for (const para of paragraphs) {
       if (para.isHeading) {
         segments.push({
@@ -303,10 +403,9 @@ export async function parsePdfFile(
     }
   }
 
-  await loadingTask.destroy();
-
-  // Rebalance any sentences split across PDF page breaks so every segment ends on a full sentence
-  const { segments: balancedSegments } = rebalanceSentenceSegments(segments);
+  // Strip any remaining repeating book titles / running headers, then stitch split sentences across page breaks
+  const { segments: headerCleanedSegments } = stripRepeatingRunningHeaders(segments, title);
+  const { segments: balancedSegments } = rebalanceSentenceSegments(headerCleanedSegments);
 
   if (balancedSegments.length === 0) {
     throw new Error(

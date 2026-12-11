@@ -1325,8 +1325,16 @@ export function rebalanceSentenceSegments<T extends SentenceSegmentLike>(
     if (SENTENCE_TERMINAL_RE.test(cur.text)) continue;
 
     // Only pull continuation words from `next` when `next` truly continues `cur`'s sentence
+    const isCrossPageCapitalContinuation =
+      next.pageNumber > cur.pageNumber &&
+      cur.text.length >= 30 &&
+      !/^(?:[-–—•▪◦●*]\s|\d+[.)]\s|(?:chương|phần|mục|bài|quyển|tập|hồi|chapter|part|section)\b)/i.test(
+        next.text,
+      );
     const isContinuation =
-      next.continuesPrevious === true || CONTINUATION_START_RE.test(next.text);
+      next.continuesPrevious === true ||
+      CONTINUATION_START_RE.test(next.text) ||
+      isCrossPageCapitalContinuation;
     if (!isContinuation) continue;
 
     const endIdx = findSentenceEndIndex(next.text);
@@ -1383,6 +1391,347 @@ export function rebalanceSentenceSegments<T extends SentenceSegmentLike>(
   };
 
   return { segments: finalSegments, changed: true, remapIndex };
+}
+
+// ---------------------------------------------------------------------------
+// Repeating PDF Running Header / Footer / Book Title Stripping
+// ---------------------------------------------------------------------------
+
+const STANDALONE_PAGE_MARKER_RE =
+  /^[\s|·•▪◦●■□\-–—_=*~]*(?:(?:trang|tr\.?|page|p\.?)\s*)?\d{1,4}(?:\s*[/\\-]\s*\d{1,4})?[\s|·•▪◦●■□\-–—_=*~]*$/i;
+
+const WATERMARK_FOOTER_RE =
+  /(?:https?:\/\/|www\.|\.(?:com|vn|net|org|info)\b|\bebook\b|sachvui|thuviensach|dtv-ebook|tve-4u|chia sẻ ebook|sách điện tử)/i;
+
+const CHAPTER_OPENER_RE =
+  /^(?:chương|phần|mục|bài|quyển|tập|hồi|tiết|lời nói đầu|lời mở đầu|lời giới thiệu|lời tựa|dẫn nhập|kết luận|phụ lục|chapter|part|section|preface|introduction|prologue|epilogue|appendix)\b/i;
+
+function isAllCapsTitleText(text: string): boolean {
+  const letters = text.replace(/[^A-Za-zÀ-ỹ]/g, "");
+  return letters.length >= 3 && letters === letters.toUpperCase();
+}
+
+/**
+ * Produces a normalized comparison key for candidate PDF running headers/footers
+ * (book titles, alternate-page titles, repeating chapter headers, watermarks).
+ * Strips surrounding decorative glyphs and attached page numbers while preserving
+ * chapter/part numbers (e.g. "Chương 1", "Phần 2").
+ * Returns "" if the text is long or multi-sentence prose.
+ */
+export function canonicalRunningHeaderKey(raw: string): string {
+  if (!raw) return "";
+  const text = repairBrokenVietnameseWords(collapseSpacedLetters(raw))
+    .replace(/\u00A0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!text || text.length > 130) return "";
+
+  // Never treat multi-sentence prose as a running header/footer
+  const firstSentenceEnd = findSentenceEndIndex(text);
+  if (firstSentenceEnd !== -1 && firstSentenceEnd < text.length - 2) {
+    return "";
+  }
+
+  let key = text.toLowerCase().normalize("NFC");
+
+  // Strip surrounding decorative glyphs (bars, bullets, dashes, stars, tildes)
+  key = key.replace(
+    /^[\s|·•▪◦●■□\-–—_=*~«»‹›<>]+|[\s|·•▪◦●■□\-–—_=*~«»‹›<>]+$/g,
+    "",
+  );
+
+  // Strip leading page labels/numbers (e.g., "Trang 43 - ", "Page 12 | ", "43 ")
+  // Preserves numbered list items like "1. Không chỉ trích" because of dot/paren check
+  key = key.replace(
+    /^(?:(?:trang|tr\.?|page|p\.?)\s*\d{1,4}|\d{1,4})(?:\s*[/\\-]\s*\d{1,4})?(?:\s*[-–—|·•:]\s*|\s+)(?=[a-zà-ỹ&])/i,
+    "",
+  );
+
+  // Strip trailing page labels ("- Trang 43", "| Page 12")
+  key = key.replace(
+    /(?:\s*[-–—|·•:]\s*|\s+)(?:trang|tr\.?|page|p\.?)\s*\d{1,4}(?:\s*[/\\-]\s*\d{1,4})?$/i,
+    "",
+  );
+
+  // Strip trailing bare page numbers unless preceded by chapter/part keywords
+  if (
+    !/(?:chương|phần|mục|bài|quyển|tập|hồi|tiết|điều|chapter|part|section|book|vol\.?|volume)\s+\d{1,4}$/i.test(
+      key,
+    )
+  ) {
+    key = key.replace(/(?:\s*[-–—|·•:]\s*|\s+)\d{1,4}(?:\s*[/\\-]\s*\d{1,4})?$/, "");
+  }
+
+  key = key
+    .replace(/^[\s|·•▪◦●■□\-–—_=*~]+|[\s|·•▪◦●■□\-–—_=*~]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const letterCount = (key.match(/[a-zà-ỹ]/gi) || []).length;
+  if (letterCount < 3) return "";
+
+  return key;
+}
+
+/**
+ * Detects and removes repeating PDF running headers/footers (such as book titles like
+ * "ĐẮC NHÂN TÂM", alternate-page titles like "HOW TO WIN FRIENDS & INFLUENCE PEOPLE",
+ * repeating chapter running heads, and page-number/watermark footers) that interrupt
+ * continuous reading across page turns.
+ *
+ * Should be called BEFORE `rebalanceSentenceSegments` so removing mid-sentence running
+ * titles allows split sentences across page breaks to stitch back seamlessly.
+ */
+export function stripRepeatingRunningHeaders<T extends SentenceSegmentLike>(
+  segments: T[],
+  bookTitle?: string,
+): { segments: T[]; changed: boolean; remapIndex: (oldIdx: number) => number } {
+  if (segments.length < 3) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  // Group segment indices per page so we know which segments sit at top/bottom page boundaries
+  const pageIndicesMap = new Map<number, number[]>();
+  for (let i = 0; i < segments.length; i++) {
+    const p = segments[i].pageNumber;
+    let arr = pageIndicesMap.get(p);
+    if (!arr) {
+      arr = [];
+      pageIndicesMap.set(p, arr);
+    }
+    arr.push(i);
+  }
+
+  const pageFirstTwo = new Set<number>();
+  const pageLastTwo = new Set<number>();
+  const pageFirstIdx = new Map<number, number>();
+  const pageLastIdx = new Map<number, number>();
+  const pageSegCount = new Map<number, number>();
+
+  for (const [pageNum, idxs] of pageIndicesMap.entries()) {
+    pageSegCount.set(pageNum, idxs.length);
+    pageFirstIdx.set(pageNum, idxs[0]);
+    pageLastIdx.set(pageNum, idxs[idxs.length - 1]);
+    for (let k = 0; k < Math.min(2, idxs.length); k++) {
+      pageFirstTwo.add(idxs[k]);
+      pageLastTwo.add(idxs[idxs.length - 1 - k]);
+    }
+  }
+
+  const isSandwichedMidSentence = (idx: number): boolean => {
+    // Look up to 2 segments backward/forward to tolerate 2-line split running headers
+    let prevProse: T | null = null;
+    for (let p = idx - 1; p >= Math.max(0, idx - 2); p--) {
+      const cand = segments[p];
+      if (!cand.isHeading && cand.text.trim().length > 0 && !STANDALONE_PAGE_MARKER_RE.test(cand.text)) {
+        prevProse = cand;
+        break;
+      }
+    }
+    let nextProse: T | null = null;
+    for (let n = idx + 1; n <= Math.min(segments.length - 1, idx + 2); n++) {
+      const cand = segments[n];
+      if (!cand.isHeading && cand.text.trim().length > 0 && !STANDALONE_PAGE_MARKER_RE.test(cand.text)) {
+        nextProse = cand;
+        break;
+      }
+    }
+    if (!prevProse || !nextProse) return false;
+    const prevText = prevProse.text.trim();
+    const nextText = nextProse.text.trim();
+    if (SENTENCE_TERMINAL_RE.test(prevText)) return false;
+    return (
+      nextProse.continuesPrevious === true ||
+      CONTINUATION_START_RE.test(nextText) ||
+      (nextProse.pageNumber > prevProse.pageNumber && prevText.length >= 30)
+    );
+  };
+
+  interface HeaderOccurrence {
+    idx: number;
+    pageNumber: number;
+    isBoundary: boolean;
+    isFirstOnPage: boolean;
+    isLastOnMultiSegPage: boolean;
+    isHeading: boolean;
+    isAllCaps: boolean;
+    isSandwiched: boolean;
+    endsWithExclaimOrQuestion: boolean;
+    endsWithPeriod: boolean;
+    startsWithQuote: boolean;
+  }
+
+  interface HeaderGroup {
+    key: string;
+    distinctPages: Set<number>;
+    boundaryPages: Set<number>;
+    occurrences: HeaderOccurrence[];
+  }
+
+  const groups = new Map<string, HeaderGroup>();
+  const dropIndices = new Set<number>();
+  const bookTitleKey = bookTitle ? canonicalRunningHeaderKey(bookTitle) : "";
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const trimmed = seg.text.trim();
+    const isBoundary = pageFirstTwo.has(i) || pageLastTwo.has(i);
+    const sandwiched = isSandwichedMidSentence(i);
+
+    if (!trimmed) {
+      dropIndices.add(i);
+      continue;
+    }
+
+    // Drop standalone page markers like "Trang 43", "43", "- 43 -", "43 / 322"
+    if (STANDALONE_PAGE_MARKER_RE.test(trimmed) && (isBoundary || sandwiched)) {
+      dropIndices.add(i);
+      continue;
+    }
+
+    const key = canonicalRunningHeaderKey(trimmed);
+    if (!key) continue;
+
+    const pCount = pageSegCount.get(seg.pageNumber) ?? 1;
+    const isFirstOnPage = pageFirstIdx.get(seg.pageNumber) === i;
+    const isLastOnMultiSegPage = pCount >= 2 && pageLastIdx.get(seg.pageNumber) === i;
+
+    const occ: HeaderOccurrence = {
+      idx: i,
+      pageNumber: seg.pageNumber,
+      isBoundary,
+      isFirstOnPage,
+      isLastOnMultiSegPage,
+      isHeading: Boolean(seg.isHeading),
+      isAllCaps: isAllCapsTitleText(trimmed),
+      isSandwiched: sandwiched,
+      endsWithExclaimOrQuestion: /[!?]["”'’)\]]*$/.test(trimmed),
+      endsWithPeriod: /\.(?:["”'’)\]]*)$/.test(trimmed),
+      startsWithQuote: /^[“"‘']/.test(trimmed),
+    };
+
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        distinctPages: new Set<number>(),
+        boundaryPages: new Set<number>(),
+        occurrences: [],
+      };
+      groups.set(key, group);
+    }
+    group.distinctPages.add(seg.pageNumber);
+    if (isBoundary || occ.isHeading) {
+      group.boundaryPages.add(seg.pageNumber);
+    }
+    group.occurrences.push(occ);
+  }
+
+  for (const group of groups.values()) {
+    const distinctCount = group.distinctPages.size;
+    const boundaryCount = group.boundaryPages.size;
+    const hasSandwiched = group.occurrences.some((o) => o.isSandwiched);
+    const matchesBookTitle = Boolean(bookTitleKey && group.key === bookTitleKey);
+    const isWatermark = WATERMARK_FOOTER_RE.test(group.key);
+    const allCapsRatio =
+      group.occurrences.filter((o) => o.isAllCaps).length / group.occurrences.length;
+    const isAllCapsGroup = allCapsRatio >= 0.7;
+    const isHeadingGroup =
+      group.occurrences.filter((o) => o.isHeading).length / group.occurrences.length >= 0.6;
+    const hasQuoteDialogue = group.occurrences.some((o) => o.startsWithQuote);
+    const hasExclaimQuestion = group.occurrences.some((o) => o.endsWithExclaimOrQuestion);
+    const hasPeriod = group.occurrences.some((o) => o.endsWithPeriod);
+
+    // Protect short dialogue lines like "Không!", "Thật sao?", or quoted speech
+    if (hasQuoteDialogue && !(isAllCapsGroup && boundaryCount >= 4)) continue;
+    if (hasExclaimQuestion && !(isAllCapsGroup && boundaryCount >= 5)) continue;
+    if (
+      hasPeriod &&
+      !isWatermark &&
+      !isAllCapsGroup &&
+      !matchesBookTitle &&
+      !hasSandwiched &&
+      boundaryCount < 4
+    ) {
+      continue;
+    }
+
+    // Require strong cross-page repetition evidence
+    const isRepeating =
+      (distinctCount >= 3 &&
+        (boundaryCount >= 2 || isAllCapsGroup || isHeadingGroup || isWatermark)) ||
+      (distinctCount >= 2 &&
+        (matchesBookTitle || isWatermark || (hasSandwiched && boundaryCount >= 2)));
+
+    if (!isRepeating) continue;
+
+    // Decide which (if any) single genuine occurrence to preserve
+    const keepIdxSet = new Set<number>();
+
+    if (!isWatermark) {
+      if (CHAPTER_OPENER_RE.test(group.key)) {
+        // Chapter/part title repeated as running header: keep the real chapter start once
+        const nonBoundaryReal = group.occurrences.filter(
+          (o) => !o.isBoundary && !o.isSandwiched,
+        );
+        if (nonBoundaryReal.length > 0 && nonBoundaryReal.length < group.occurrences.length) {
+          keepIdxSet.add(nonBoundaryReal[0].idx);
+        } else {
+          const firstValid = group.occurrences.find(
+            (o) => !o.isSandwiched && !(o.isLastOnMultiSegPage && !o.isFirstOnPage),
+          );
+          if (firstValid) keepIdxSet.add(firstValid.idx);
+        }
+      } else {
+        // Book title / alternate-page title / author running header:
+        // Only preserve once if it genuinely opens the cover/title page (page <= 2, not bottom footer, not mid-sentence)
+        const coverTitle = group.occurrences.find(
+          (o) => o.pageNumber <= 2 && !o.isSandwiched && !o.isLastOnMultiSegPage,
+        );
+        if (coverTitle) keepIdxSet.add(coverTitle.idx);
+      }
+    }
+
+    for (const occ of group.occurrences) {
+      if (!keepIdxSet.has(occ.idx)) {
+        dropIndices.add(occ.idx);
+      }
+    }
+  }
+
+  if (dropIndices.size === 0) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  const oldToNew = new Map<number, number>();
+  const keptSegments: T[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    if (dropIndices.has(i)) continue;
+    const newIdx = keptSegments.length;
+    oldToNew.set(i, newIdx);
+    keptSegments.push({
+      ...segments[i],
+      index: newIdx,
+    });
+  }
+
+  const remapIndex = (oldIdx: number): number => {
+    if (keptSegments.length === 0) return 0;
+    const clampedOld = Math.max(0, Math.min(oldIdx, segments.length - 1));
+    for (let probe = clampedOld; probe >= 0; probe--) {
+      const mapped = oldToNew.get(probe);
+      if (mapped !== undefined) return mapped;
+    }
+    for (let probe = clampedOld + 1; probe < segments.length; probe++) {
+      const mapped = oldToNew.get(probe);
+      if (mapped !== undefined) return mapped;
+    }
+    return 0;
+  };
+
+  return { segments: keptSegments, changed: true, remapIndex };
 }
 
 /**
