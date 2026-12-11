@@ -23,6 +23,7 @@ import { LibraryView } from "./components/LibraryView";
 import { ReaderView } from "./components/ReaderView";
 import { VoicesView } from "./components/VoicesView";
 import { AudioPlayerBar } from "./components/AudioPlayerBar";
+import { OfflineIndicator } from "./components/OfflineIndicator";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>("library");
@@ -278,6 +279,8 @@ export default function App() {
         onSelectTab={setActiveTab}
         onTriggerUpload={handleTriggerFilePicker}
       />
+
+      <OfflineIndicator />
 
       <main className={`flex-1 ${activeBook ? "pb-36 sm:pb-28" : "pb-12"}`}>
         {activeTab === "library" && (

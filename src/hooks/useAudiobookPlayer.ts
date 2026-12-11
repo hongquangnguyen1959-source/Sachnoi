@@ -235,6 +235,9 @@ export function useAudiobookPlayer({
       clearPrefetchDelayTimer();
       // Abort previous loop controller cleanly; underlying network fetches continue populating cache!
       prefetchAbortRef.current?.abort();
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        return;
+      }
       const controller = new AbortController();
       prefetchAbortRef.current = controller;
 
@@ -370,8 +373,8 @@ export function useAudiobookPlayer({
 
       onProgressRef.current?.(activeBook.id, index);
 
-      // Offline browser speech mode
-      if (chosenEngine === "device") {
+      const playWithDeviceFallback = (fallbackFromNeural = false) => {
+        clearLoadingTimer();
         const wordsCount = segment.text.split(/\s+/).filter(Boolean).length;
         const estDuration = Math.max(2, wordsCount / 2.6 / rateRef.current);
         setDuration(estDuration);
@@ -387,7 +390,7 @@ export function useAudiobookPlayer({
           style: chosenStyle,
           rate: rateRef.current,
           volume: volumeRef.current,
-          startSentenceIndex: startSentenceIdx,
+          startSentenceIndex: fallbackFromNeural ? 0 : startSentenceIdx,
           preferredVoiceURI,
           onStart: () => {
             if (seq !== requestSeqRef.current) return;
@@ -407,7 +410,11 @@ export function useAudiobookPlayer({
             const currentBook = bookRef.current;
             const nextIndex = segmentIndexRef.current + 1;
             if (currentBook && nextIndex < currentBook.segments.length) {
-              void loadAndPlaySegment(nextIndex, { overrideEngine: "device" });
+              // If user's preference is neural, re-evaluate on next segment (uses IndexedDB cache or online neural if Wi-Fi returned)
+              void loadAndPlaySegment(
+                nextIndex,
+                fallbackFromNeural ? undefined : { overrideEngine: "device" },
+              );
             } else {
               setIsPlaying(false);
             }
@@ -419,6 +426,11 @@ export function useAudiobookPlayer({
             setErrorCode("DEVICE_ERROR");
           },
         });
+      };
+
+      // Offline browser speech mode
+      if (chosenEngine === "device") {
+        playWithDeviceFallback(false);
         return;
       }
 
@@ -443,20 +455,25 @@ export function useAudiobookPlayer({
         segment.isHeading,
       );
 
-      if (!instantUrl) {
-        // Wait 320ms before displaying loading spinner so fast local/stream hits stay seamless
-        loadingDelayTimerRef.current = window.setTimeout(() => {
-          if (seq === requestSeqRef.current) {
-            setIsLoadingAudio(true);
-          }
-        }, 320);
+      const isCurrentlyOffline =
+        typeof navigator !== "undefined" && !navigator.onLine;
 
-        // Kick off lookahead prefetching right away so N+1..N+6 buffer in parallel
-        prefetchDelayTimerRef.current = window.setTimeout(() => {
-          if (seq === requestSeqRef.current && bookRef.current?.id === activeBook.id) {
-            scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
-          }
-        }, 180);
+      if (!instantUrl) {
+        if (!isCurrentlyOffline) {
+          // Wait 320ms before displaying loading spinner so fast local/stream hits stay seamless
+          loadingDelayTimerRef.current = window.setTimeout(() => {
+            if (seq === requestSeqRef.current) {
+              setIsLoadingAudio(true);
+            }
+          }, 320);
+
+          // Kick off lookahead prefetching right away so N+1..N+6 buffer in parallel
+          prefetchDelayTimerRef.current = window.setTimeout(() => {
+            if (seq === requestSeqRef.current && bookRef.current?.id === activeBook.id) {
+              scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
+            }
+          }, 180);
+        }
       } else {
         setIsLoadingAudio(false);
         scheduleRollingPrefetch(activeBook, index, chosenVoice, chosenStyle);
@@ -474,6 +491,29 @@ export function useAudiobookPlayer({
           ));
 
         if (seq !== requestSeqRef.current) return;
+
+        // If offline and segment isn't cached in IndexedDB, check Service Worker stream cache or fall back seamlessly to offline Device Speech
+        if (!localUrl && typeof navigator !== "undefined" && !navigator.onLine) {
+          const cachedStreamUrl = buildStreamingNarrationUrl(
+            segment.text,
+            chosenVoice,
+            chosenStyle,
+            segment.isHeading,
+          );
+          let hasSwCache = false;
+          if (cachedStreamUrl && typeof caches !== "undefined") {
+            try {
+              const swMatch = await caches.match(cachedStreamUrl);
+              hasSwCache = Boolean(swMatch);
+            } catch {
+              hasSwCache = false;
+            }
+          }
+          if (!hasSwCache) {
+            playWithDeviceFallback(true);
+            return;
+          }
+        }
 
         // 2. If not cached locally, stream progressively via GET /api/tts-neural so audio starts
         // on the VERY FIRST MP3 chunk (~0.4-0.8s) instead of waiting for full paragraph download!
@@ -510,9 +550,13 @@ export function useAudiobookPlayer({
         try {
           await audio.play();
         } catch (streamPlayErr) {
-          // If progressive GET stream failed (e.g. transient 502), cleanly retry via buffered POST
+          // If progressive GET stream failed (e.g. transient 502 or offline), retry via POST or fall back offline
           if (!usedProgressiveStream || controller.signal.aborted || seq !== requestSeqRef.current) {
             throw streamPlayErr;
+          }
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            playWithDeviceFallback(true);
+            return;
           }
           const fallbackUrl = await fetchNarrationAudioUrl(
             segment.text,
@@ -542,6 +586,14 @@ export function useAudiobookPlayer({
         }
       } catch (err) {
         if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+        // If offline or network unreachable, seamlessly read via on-device Vietnamese voice instead of failing
+        if (
+          typeof navigator !== "undefined" &&
+          !navigator.onLine
+        ) {
+          playWithDeviceFallback(true);
+          return;
+        }
         clearLoadingTimer();
         setIsLoadingAudio(false);
         setIsPlaying(false);
@@ -809,7 +861,11 @@ export function useAudiobookPlayer({
       setCurrentSegmentIndex(startIndex);
       segmentIndexRef.current = startIndex;
 
-      if (book && engineRef.current === "neural") {
+      if (
+        book &&
+        engineRef.current === "neural" &&
+        (typeof navigator === "undefined" || navigator.onLine)
+      ) {
         const controller = new AbortController();
         prefetchAbortRef.current = controller;
         const warmItems: Array<{ index: number; text: string; isHeading?: boolean }> = [];
@@ -1118,7 +1174,8 @@ export function useAudiobookPlayer({
       setErrorCode(null);
       setAuditioningVoice(targetVoice);
 
-      if (engineRef.current === "device") {
+      const isOffline = typeof navigator !== "undefined" && !navigator.onLine;
+      if (engineRef.current === "device" || isOffline) {
         const preferredVoiceURI =
           targetVoice === "female" ? femaleUriRef.current : maleUriRef.current;
         auditionDeviceRef.current?.start({
@@ -1177,7 +1234,14 @@ export function useAudiobookPlayer({
 
   const prewarmSegments = useCallback((indices: number[]) => {
     const activeBook = bookRef.current;
-    if (!activeBook || engineRef.current !== "neural" || indices.length === 0) return;
+    if (
+      !activeBook ||
+      engineRef.current !== "neural" ||
+      indices.length === 0 ||
+      (typeof navigator !== "undefined" && !navigator.onLine)
+    ) {
+      return;
+    }
     const chosenVoice = voiceRef.current;
     const chosenStyle = styleRef.current;
 

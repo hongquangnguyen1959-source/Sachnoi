@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E4D3B" />
+      <stop offset="100%" stop-color="#143326" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <!-- Open book pages -->
+  <path
+    d="M118 176c0-18 14-32 32-32h74c18 0 32 14 32 32v176c-14-12-32-18-52-18h-54c-18 0-32-14-32-32V176z"
+    fill="#F9F7F2"
+  />
+  <path
+    d="M394 176c0-18-14-32-32-32h-74c-18 0-32 14-32 32v176c14-12 32-18 52-18h54c18 0 32-14 32-32V176z"
+    fill="#EFE9DC"
+  />
+  <!-- Book spine divider -->
+  <rect x="251" y="160" width="10" height="190" rx="5" fill="#1B4332" opacity="0.22" />
+  <!-- Editorial text lines on left page -->
+  <rect x="148" y="186" width="76" height="12" rx="6" fill="#1B4332" opacity="0.26" />
+  <rect x="148" y="216" width="64" height="12" rx="6" fill="#1B4332" opacity="0.26" />
+  <rect x="148" y="246" width="72" height="12" rx="6" fill="#1B4332" opacity="0.26" />
+  <!-- Sound wave bars on right page -->
+  <rect x="292" y="220" width="14" height="44" rx="7" fill="#D97706" />
+  <rect x="318" y="196" width="14" height="92" rx="7" fill="#1B4332" />
+  <rect x="344" y="212" width="14" height="60" rx="7" fill="#D97706" />
+</svg>

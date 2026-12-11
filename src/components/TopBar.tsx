@@ -1,5 +1,6 @@
 import { Upload } from "lucide-react";
 import type { AppTab } from "../types";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface TopBarProps {
   activeTab: AppTab;
@@ -20,7 +21,7 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 bg-[#F9F7F2]/95 backdrop-blur-sm border-b border-[#E4DDD0]">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
+      <div className="max-w-6xl mx-auto px-3.5 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2.5 sm:gap-8">
         {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"
@@ -60,15 +61,17 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: Primary CTA */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Install App + Primary CTA */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <PWAInstallButton />
           <button
             type="button"
             onClick={onTriggerUpload}
-            className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#F9F7F2] bg-[#1B4332] hover:bg-[#143326] rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+            className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-[#F9F7F2] bg-[#1B4332] hover:bg-[#143326] rounded-lg transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
           >
             <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" aria-hidden="true" />
-            <span>Nhập sách PDF</span>
+            <span className="sm:hidden">Nhập PDF</span>
+            <span className="hidden sm:inline">Nhập sách PDF</span>
           </button>
         </div>
       </div>
