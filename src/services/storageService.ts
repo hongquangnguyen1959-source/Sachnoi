@@ -1,4 +1,5 @@
 import type { BookItem, BookmarkItem, ReaderPreferences } from "../types";
+import { repairBrokenVietnameseWords } from "../utils/speechText";
 
 const DB_NAME = "van_thanh_audiobook_db";
 const DB_VERSION = 2;
@@ -77,8 +78,31 @@ export async function loadSavedBooks(): Promise<BookItem[]> {
       const req = tx.objectStore(STORE_BOOKS).getAll();
       req.onsuccess = () => {
         const list = (req.result as BookItem[]) || [];
-        list.sort((a, b) => b.createdAt - a.createdAt);
-        resolve(list);
+        const repairedList = list.map((book) => {
+          if (book.isSample || !Array.isArray(book.segments)) return book;
+          let changed = false;
+          const fixedTitle = repairBrokenVietnameseWords(book.title);
+          if (fixedTitle !== book.title) changed = true;
+          const fixedSegments = book.segments.map((seg) => {
+            const fixedText = repairBrokenVietnameseWords(seg.text);
+            if (fixedText !== seg.text) {
+              changed = true;
+              return { ...seg, text: fixedText };
+            }
+            return seg;
+          });
+          if (!changed) return book;
+          const updatedBook: BookItem = {
+            ...book,
+            title: fixedTitle,
+            segments: fixedSegments,
+          };
+          // Silently persist cleaned text back to IndexedDB so existing books stay fixed
+          void saveBook(updatedBook);
+          return updatedBook;
+        });
+        repairedList.sort((a, b) => b.createdAt - a.createdAt);
+        resolve(repairedList);
       };
       req.onerror = () => reject(req.error);
     });

@@ -3,6 +3,7 @@ import express from "express";
 import type { Request, Response } from "express";
 import path from "path";
 import crypto from "crypto";
+import http from "http";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 import {
@@ -265,10 +266,31 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (!isProduction) {
+    const disableHmr = process.env.DISABLE_HMR === "true";
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : { server: httpServer },
+      },
+      plugins: disableHmr
+        ? [
+            {
+              name: "disable-vite-client-ws-when-hmr-off",
+              transform(code, id) {
+                if (id.includes("vite/dist/client/client.mjs")) {
+                  return code.replace(
+                    /const transport = normalizeModuleRunnerTransport\([\s\S]*?\}\)\(\)\);/,
+                    "const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });",
+                  );
+                }
+              },
+            },
+          ]
+        : [],
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -280,7 +302,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Sách Nói Free For Everyone server listening on http://localhost:${PORT}`);
   });
 }

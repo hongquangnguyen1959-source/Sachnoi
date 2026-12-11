@@ -1,7 +1,10 @@
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { BookItem, BookSegment } from "../types";
-import { collapseSpacedLetters } from "../utils/speechText";
+import {
+  collapseSpacedLetters,
+  repairBrokenVietnameseWords,
+} from "../utils/speechText";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -122,8 +125,19 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
         !/^[,.;:!?)\]]/.test(text)
       ) {
         if (currentLine.hasPosition && hasPos) {
-          // Only insert a space when the real horizontal gap exceeds normal letter-tracking
-          if (gap > fontSize * 0.22) {
+          // Serif capitals & Vietnamese font switches (e.g. "T" + "ướng") often report slightly wider kerning gaps;
+          // avoid inserting a spurious space between a standalone consonant onset and a lowercase Vietnamese continuation.
+          const trailingToken = currentLine.text.match(/(?:^|\s)([A-Za-zÀ-ỹ]+)$/)?.[1] ?? "";
+          const looksLikeSplitOnset =
+            /^(?:b|c|ch|d|đ|g|gh|gi|h|k|kh|l|m|n|ng|ngh|nh|p|ph|q|qu|r|s|t|th|tr|v|x)$/i.test(
+              trailingToken,
+            ) &&
+            /^[a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]/.test(
+              text,
+            );
+          const spaceThreshold = looksLikeSplitOnset ? fontSize * 0.38 : fontSize * 0.24;
+
+          if (gap > spaceThreshold) {
             separator = gap > fontSize * 0.58 ? "  " : " ";
           }
         } else {
@@ -159,10 +173,12 @@ function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: str
   let prevLine: LineGroup | null = null;
 
   const cleanExtractedText = (raw: string): string =>
-    collapseSpacedLetters(raw.replace(/[©®™]/g, ""))
-      .replace(/\s+([,.;:!?])/g, "$1")
-      .replace(/\s+/g, " ")
-      .trim();
+    repairBrokenVietnameseWords(
+      collapseSpacedLetters(raw.replace(/[©®™]/g, ""))
+        .replace(/\s+([,.;:!?])/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim(),
+    );
 
   const flushBuffer = () => {
     const normalized = cleanExtractedText(buffer);
@@ -265,10 +281,10 @@ export async function parsePdfFile(
     const meta = await pdfDoc.getMetadata();
     const info = meta?.info as Record<string, unknown> | undefined;
     if (typeof info?.Title === "string" && info.Title.trim().length > 2) {
-      title = info.Title.trim();
+      title = repairBrokenVietnameseWords(info.Title.trim());
     }
     if (typeof info?.Author === "string" && info.Author.trim().length > 1) {
-      author = info.Author.trim();
+      author = repairBrokenVietnameseWords(info.Author.trim());
     }
   } catch {
     // Fallback to filename

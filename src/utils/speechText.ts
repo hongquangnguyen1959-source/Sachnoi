@@ -378,6 +378,753 @@ export function collapseSpacedLetters(input: string): string {
   return text;
 }
 
+// ---------------------------------------------------------------------------
+// Vietnamese PDF Orthographic Repair (e.g. "T ướng" -> "Tướng", "Ng ười" -> "Người")
+// ---------------------------------------------------------------------------
+
+const VN_ONSETS_SET = new Set([
+  "",
+  "b",
+  "c",
+  "ch",
+  "d",
+  "đ",
+  "g",
+  "gh",
+  "gi",
+  "h",
+  "k",
+  "kh",
+  "l",
+  "m",
+  "n",
+  "ng",
+  "ngh",
+  "nh",
+  "p",
+  "ph",
+  "qu",
+  "r",
+  "s",
+  "t",
+  "th",
+  "tr",
+  "v",
+  "x",
+]);
+
+const VN_NON_EMPTY_ONSETS = new Set(
+  Array.from(VN_ONSETS_SET).filter((o) => o.length > 0),
+);
+
+const VN_VALID_NUCLEI = new Set([
+  // Single vowels
+  "a",
+  "ă",
+  "â",
+  "e",
+  "ê",
+  "i",
+  "o",
+  "ô",
+  "ơ",
+  "u",
+  "ư",
+  "y",
+  // Diphthongs
+  "ai",
+  "ao",
+  "au",
+  "âu",
+  "ay",
+  "ây",
+  "eo",
+  "êu",
+  "ia",
+  "iê",
+  "iu",
+  "oa",
+  "oă",
+  "oe",
+  "oi",
+  "ôi",
+  "ơi",
+  "oo",
+  "ua",
+  "uă",
+  "uâ",
+  "uê",
+  "ui",
+  "uô",
+  "uơ",
+  "uy",
+  "ưa",
+  "ươ",
+  "ưu",
+  "yê",
+  // Triphthongs
+  "iêu",
+  "oai",
+  "oao",
+  "oay",
+  "oeo",
+  "uai",
+  "uao",
+  "uay",
+  "uây",
+  "uôi",
+  "uya",
+  "uyê",
+  "uyu",
+  "ươi",
+  "ươu",
+  "yêu",
+]);
+
+const VN_VALID_CODAS = new Set(["", "c", "ch", "m", "n", "ng", "nh", "p", "t"]);
+
+// Nuclei that MUST be followed by a consonant coda (cannot stand as an open syllable)
+const VN_REQUIRE_CODA_NUCLEI = new Set(["ă", "â", "iê", "oă", "oo", "uă", "uâ", "uô", "ươ", "uyê", "yê"]);
+
+// Nuclei ending in off-glides (i/y/o/u) that CANNOT take a final consonant coda
+const VN_OPEN_ONLY_NUCLEI = new Set([
+  "ai",
+  "ao",
+  "au",
+  "âu",
+  "ay",
+  "ây",
+  "eo",
+  "êu",
+  "ia",
+  "iu",
+  "oi",
+  "ôi",
+  "ơi",
+  "ua",
+  "ui",
+  "ưa",
+  "ưu",
+  "iêu",
+  "oai",
+  "oao",
+  "oay",
+  "oeo",
+  "uai",
+  "uao",
+  "uay",
+  "uây",
+  "uôi",
+  "uya",
+  "uyu",
+  "ươi",
+  "ươu",
+  "yêu",
+]);
+
+// Broken Vietnamese vowel/medial rhymes that NEVER exist as standalone Vietnamese words
+const BROKEN_VN_RHYMES = new Set([
+  "ởng",
+  "ớng",
+  "ờng",
+  "ợng",
+  "ơng",
+  "ỡn",
+  "ợc",
+  "ớc",
+  "ờn",
+  "ợn",
+  "ớm",
+  "ợm",
+  "ợt",
+  "ời",
+  "ới",
+  "ướng",
+  "ưởng",
+  "ượng",
+  "ường",
+  "ược",
+  "ười",
+  "ưới",
+  "ượn",
+  "ườn",
+  "ướn",
+  "ướm",
+  "ượm",
+  "ướt",
+  "ượt",
+  "ếng",
+  "ệt",
+  "ến",
+  "ết",
+  "ểu",
+  "ễn",
+  "ềm",
+  "ền",
+  "ều",
+  "ện",
+  "ộc",
+  "ốn",
+  "ổi",
+  "ối",
+  "ồng",
+  "ỗi",
+  "ận",
+  "iệt",
+  "iếng",
+  "uyển",
+  "uyện",
+  "uyết",
+  "uyên",
+  "uyễn",
+  "uyền",
+]);
+
+// Label nouns that commonly precede a single uppercase letter identifier (e.g., "nhóm B ở tầng 2")
+const LABEL_CLASSIFIER_WORDS = new Set([
+  "nhóm",
+  "loại",
+  "hạng",
+  "mục",
+  "câu",
+  "phần",
+  "điểm",
+  "hình",
+  "bảng",
+  "vitamin",
+  "tầng",
+  "khu",
+  "khối",
+  "đội",
+  "lớp",
+  "tòa",
+  "căn",
+  "lô",
+  "cỡ",
+  "size",
+  "cấp",
+  "bậc",
+  "hệ",
+  "chữ",
+  "biến",
+  "trục",
+  "góc",
+  "cạnh",
+  "đoạn",
+  "tia",
+  "gen",
+  "máu",
+  "phim",
+  "bài",
+  "đề",
+  "mã",
+  "ca",
+  "kênh",
+  "tuyến",
+  "bến",
+  "cổng",
+  "ga",
+  "số",
+  "phòng",
+  "xe",
+  "máy",
+]);
+
+const SHORT_EN_WORDS = new Set([
+  "a",
+  "an",
+  "as",
+  "at",
+  "be",
+  "by",
+  "do",
+  "go",
+  "he",
+  "hi",
+  "if",
+  "in",
+  "is",
+  "it",
+  "me",
+  "my",
+  "no",
+  "of",
+  "ok",
+  "on",
+  "or",
+  "so",
+  "to",
+  "up",
+  "us",
+  "we",
+  "the",
+  "and",
+  "for",
+  "not",
+  "but",
+  "you",
+  "are",
+  "was",
+  "has",
+  "had",
+  "can",
+  "did",
+  "get",
+  "man",
+  "men",
+  "new",
+  "now",
+  "old",
+  "one",
+  "our",
+  "out",
+  "own",
+  "put",
+  "run",
+  "say",
+  "see",
+  "she",
+  "too",
+  "two",
+  "use",
+  "way",
+  "who",
+  "why",
+  "yes",
+  "yet",
+]);
+
+// Common standalone Vietnamese words starting with vowels or h/r/g/u that could follow an uppercase label ("nhóm B ở đây", "hạng C hay")
+const COMMON_STANDALONE_AFTER_LABEL = new Set([
+  "a",
+  "à",
+  "á",
+  "ả",
+  "ạ",
+  "ai",
+  "ám",
+  "an",
+  "án",
+  "anh",
+  "ánh",
+  "ảnh",
+  "ao",
+  "áo",
+  "ảo",
+  "áp",
+  "át",
+  "ắc",
+  "ăn",
+  "ắt",
+  "âm",
+  "ầm",
+  "ấm",
+  "ẩm",
+  "ân",
+  "ẩn",
+  "ấn",
+  "ấp",
+  "ất",
+  "âu",
+  "ấu",
+  "ấy",
+  "e",
+  "é",
+  "ẻ",
+  "em",
+  "eo",
+  "ép",
+  "ê",
+  "ế",
+  "ếch",
+  "êm",
+  "i",
+  "im",
+  "in",
+  "ít",
+  "o",
+  "ó",
+  "ò",
+  "ỏ",
+  "ọc",
+  "oi",
+  "om",
+  "on",
+  "ong",
+  "óng",
+  "óp",
+  "ô",
+  "ố",
+  "ồ",
+  "ổ",
+  "ộ",
+  "ốc",
+  "ôi",
+  "ối",
+  "ôm",
+  "ốm",
+  "ôn",
+  "ồn",
+  "ổn",
+  "ông",
+  "ống",
+  "ốp",
+  "ốt",
+  "ơ",
+  "ờ",
+  "ớ",
+  "ở",
+  "ợ",
+  "ơi",
+  "ớt",
+  "u",
+  "ú",
+  "ù",
+  "ủ",
+  "ụ",
+  "ùa",
+  "ủa",
+  "ủi",
+  "ung",
+  "úng",
+  "ủng",
+  "úp",
+  "út",
+  "uy",
+  "ư",
+  "ừ",
+  "ứ",
+  "ưa",
+  "ức",
+  "ưng",
+  "ứng",
+  "ước",
+  "ướt",
+  "ưu",
+  "y",
+  "ý",
+  "yên",
+  "yêu",
+  "yếu",
+  "hay",
+  "hai",
+  "hơn",
+  "hết",
+  "học",
+  "hỏi",
+  "họ",
+  "hành",
+  "hàng",
+  "hóa",
+  "họp",
+  "hạt",
+  "hẹp",
+  "hiểu",
+  "hiện",
+  "hướng",
+  "hơi",
+  "ra",
+  "rất",
+  "rõ",
+  "rồi",
+  "rộng",
+  "riêng",
+  "gần",
+  "gồm",
+  "gọi",
+  "giữ",
+  "giúp",
+  "gặp",
+  "gửi",
+  "gây",
+  "gia",
+  "giá",
+  "giải",
+  "giảm",
+  "giao",
+  "giáo",
+  "giới",
+  "giờ",
+  "giống",
+  "giàu",
+  "giỏi",
+]);
+
+function stripVnTone(word: string): {
+  base: string;
+  toneCount: number;
+  tone: "none" | "sac" | "huyen" | "hoi" | "nga" | "nang";
+} {
+  const nfd = word.toLowerCase().normalize("NFD");
+  let out = "";
+  let toneCount = 0;
+  let tone: "none" | "sac" | "huyen" | "hoi" | "nga" | "nang" = "none";
+
+  for (let i = 0; i < nfd.length; i++) {
+    const code = nfd.charCodeAt(i);
+    if (code === 0x0301) {
+      toneCount++;
+      tone = "sac";
+    } else if (code === 0x0300) {
+      toneCount++;
+      tone = "huyen";
+    } else if (code === 0x0309) {
+      toneCount++;
+      tone = "hoi";
+    } else if (code === 0x0303) {
+      toneCount++;
+      tone = "nga";
+    } else if (code === 0x0323) {
+      toneCount++;
+      tone = "nang";
+    } else {
+      out += nfd[i];
+    }
+  }
+
+  return { base: out.normalize("NFC"), toneCount, tone };
+}
+
+/**
+ * Validates whether a candidate string conforms strictly to standard Vietnamese syllable phonotactics.
+ */
+export function isValidVietnameseSyllable(candidate: string): boolean {
+  if (!candidate || candidate.length < 1 || candidate.length > 8) return false;
+  if (!/^[a-zA-ZàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ]+$/.test(candidate)) {
+    return false;
+  }
+
+  const { base, toneCount, tone } = stripVnTone(candidate);
+  // A Vietnamese syllable can NEVER carry more than one tone mark
+  if (toneCount > 1) return false;
+
+  // Reject letters absent from Vietnamese orthography
+  if (/[fjwz]/.test(base)) return false;
+
+  // Extract onset (longest valid consonant onset, carefully handling gi + vowel and qu + vowel)
+  let onset = "";
+  let rest = base;
+
+  if (rest.startsWith("ngh")) {
+    onset = "ngh";
+    rest = rest.slice(3);
+  } else if (rest.startsWith("qu")) {
+    onset = "qu";
+    rest = rest.slice(2);
+  } else if (rest.startsWith("gi")) {
+    // "gi" is onset + vowel "i" when followed by a consonant or end (e.g. "gìn", "gỉ", "giữ" -> "gi" + "ữ")
+    if (rest.length === 2 || !isVnVowel(rest[2])) {
+      onset = "g";
+      rest = rest.slice(1);
+    } else {
+      onset = "gi";
+      rest = rest.slice(2);
+    }
+  } else if (/^(ch|gh|kh|ng|nh|ph|th|tr)/.test(rest)) {
+    onset = rest.slice(0, 2);
+    rest = rest.slice(2);
+  } else if (rest.length > 0 && !isVnVowel(rest[0])) {
+    onset = rest[0];
+    rest = rest.slice(1);
+  }
+
+  if (!VN_ONSETS_SET.has(onset)) return false;
+
+  // Extract vowel nucleus (1 to 3 vowels)
+  let vEnd = 0;
+  while (vEnd < rest.length && isVnVowel(rest[vEnd])) {
+    vEnd++;
+  }
+  const nucleus = rest.slice(0, vEnd);
+  const coda = rest.slice(vEnd);
+
+  if (!nucleus || !VN_VALID_NUCLEI.has(nucleus)) return false;
+  if (!VN_VALID_CODAS.has(coda)) return false;
+
+  // Vietnamese orthographic onset-vowel compatibility rules
+  const firstV = nucleus[0];
+  if (onset === "k" || onset === "gh" || onset === "ngh") {
+    if (firstV !== "e" && firstV !== "ê" && firstV !== "i" && firstV !== "y") {
+      return false;
+    }
+  }
+  if (onset === "c" || onset === "g" || onset === "ng") {
+    if (firstV === "e" || firstV === "ê") return false;
+    if ((onset === "c" || onset === "ng") && (firstV === "i" || firstV === "y")) {
+      return false;
+    }
+  }
+
+  // Open vs closed syllable constraints
+  if (VN_REQUIRE_CODA_NUCLEI.has(nucleus) && !coda) return false;
+  if (VN_OPEN_ONLY_NUCLEI.has(nucleus) && coda) return false;
+
+  // Entering-tone rule: syllables ending in c, ch, p, t can ONLY have sắc or nặng tone
+  if (coda === "c" || coda === "ch" || coda === "p" || coda === "t") {
+    if (tone !== "sac" && tone !== "nang") return false;
+  }
+
+  // "ch" and "nh" codas only follow a, ê, i, y, oa, uê, uy
+  if (coda === "ch" || coda === "nh") {
+    if (!/^(a|ê|i|y|oa|uê|uy)$/.test(nucleus)) return false;
+  }
+
+  return true;
+}
+
+function isTitleOrLowerOnset(token: string): boolean {
+  if (!token || token.length > 3) return false;
+  const lower = token.toLowerCase();
+  if (!VN_NON_EMPTY_ONSETS.has(lower)) return false;
+  // Allow all-lowercase ("t", "ch", "ng", "ngh") or Title-case ("T", "Ch", "Ng", "Ngh", "Đ")
+  // Reject 2+ ALL-CAPS acronyms ("TV", "VN", "PR", "HR", "PH", "CH")
+  if (token.length >= 2 && token === token.toUpperCase()) return false;
+  return true;
+}
+
+function repairBrokenVietnameseWordsPass(
+  text: string,
+  mode: "onsetAndMedial" | "coda",
+): string {
+  // Split while preserving exact whitespace and punctuation separators
+  const parts = text.split(/(\s+)/);
+  if (parts.length < 3) return text;
+
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < parts.length) {
+    const cur = parts[i];
+    const space = parts[i + 1];
+    const next = parts[i + 2];
+
+    // Check candidate pair: wordToken + single space + wordToken
+    if (space === " " && cur && next) {
+      // Separate leading punctuation on cur and trailing punctuation on next
+      const leftMatch = cur.match(/^([^A-Za-zÀ-ỹ0-9]*)([A-Za-zÀ-ỹ]+)$/);
+      const rightMatch = next.match(
+        /^([a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]+)([^A-Za-zÀ-ỹ0-9]*)$/,
+      );
+
+      if (leftMatch && rightMatch) {
+        const [, leadPunct, leftWord] = leftMatch;
+        const [, rightWord, trailPunct] = rightMatch;
+        const combined = leftWord + rightWord;
+
+        // Look at preceding non-whitespace token to detect sentence starts & label nouns
+        const prevNonSpace = out.length >= 2 ? out[out.length - 2] : "";
+        const isAtSentenceStart =
+          leadPunct.length > 0 ||
+          prevNonSpace === "" ||
+          /[.!?…:;—–(\[“"'-]$/.test(prevNonSpace);
+        const prevLowerWord = prevNonSpace
+          .replace(/^[^A-Za-zÀ-ỹ]+|[^A-Za-zÀ-ỹ]+$/g, "")
+          .toLowerCase();
+
+        let shouldMerge = false;
+
+        if (mode === "onsetAndMedial") {
+          // CASE 1: Broken initial consonant onset + lowercase continuation
+          // e.g., "T ướng" -> "Tướng", "T rước" -> "Trước", "Ch úng" -> "Chúng", "Ng ười" -> "Người", "c ủa" -> "của"
+          if (isTitleOrLowerOnset(leftWord) && isValidVietnameseSyllable(combined)) {
+            const isSingleUpper =
+              leftWord.length === 1 &&
+              leftWord === leftWord.toUpperCase() &&
+              leftWord !== leftWord.toLowerCase();
+
+            if (!isSingleUpper) {
+              shouldMerge = true;
+            } else if (isAtSentenceStart) {
+              shouldMerge = true;
+            } else if (
+              !LABEL_CLASSIFIER_WORDS.has(prevLowerWord) &&
+              !COMMON_STANDALONE_AFTER_LABEL.has(rightWord)
+            ) {
+              shouldMerge = true;
+            }
+          }
+
+          // CASE 2: Broken medial/vowel nucleus split (e.g. "tư ởng" -> "tưởng", "ngư ời" -> "người", "ti ếng" -> "tiếng")
+          if (
+            !shouldMerge &&
+            leftWord.length >= 2 &&
+            BROKEN_VN_RHYMES.has(rightWord) &&
+            isVnVowel(leftWord[leftWord.length - 1]) &&
+            stripVnTone(leftWord).toneCount === 0 &&
+            isValidVietnameseSyllable(combined)
+          ) {
+            shouldMerge = true;
+          }
+        } else {
+          // CASE 3: Broken final coda / off-glide split (e.g. "khôn g" -> "không", "thàn h" -> "thành", "đượ c" -> "được", "ngườ i" -> "người")
+          // Lookahead guard: never steal rightWord if it can actually start the following word!
+          const nextAfterSpace = parts[i + 3] === " " ? parts[i + 4] ?? "" : "";
+          const nextAfterWord = nextAfterSpace.match(
+            /^([a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]+)/,
+          )?.[1];
+          const rightStartsFollowingWord =
+            Boolean(nextAfterWord) &&
+            isTitleOrLowerOnset(rightWord) &&
+            isValidVietnameseSyllable(rightWord + nextAfterWord);
+
+          if (
+            !rightStartsFollowingWord &&
+            leftWord.length >= 2 &&
+            !SHORT_EN_WORDS.has(leftWord.toLowerCase()) &&
+            !isClearlyEnglishWord(leftWord) &&
+            isValidVietnameseSyllable(combined)
+          ) {
+            const isPureCodaFragment = /^(c|g|h|m|n|p|t|ng|nh|ch)$/.test(rightWord);
+            const isListItemTrail = /^[.)]$/.test(trailPunct);
+            if (isPureCodaFragment && !isListItemTrail) {
+              if (
+                VIETNAMESE_DIACRITICS_RE.test(leftWord) ||
+                !isValidVietnameseSyllable(leftWord)
+              ) {
+                shouldMerge = true;
+              }
+            } else if (
+              (rightWord === "i" || rightWord === "u") &&
+              !isListItemTrail &&
+              !isValidVietnameseSyllable(leftWord)
+            ) {
+              shouldMerge = true;
+            }
+          }
+        }
+
+        if (shouldMerge) {
+          out.push(`${leadPunct}${combined}${trailPunct}`);
+          i += 3;
+          continue;
+        }
+      }
+    }
+
+    out.push(cur);
+    i += 1;
+  }
+
+  return out.join("");
+}
+
+/**
+ * Repairs Vietnamese syllables accidentally split by PDF font kerning, font-switching,
+ * or decomposed Unicode diacritics (e.g. "T ướng" -> "Tướng", "Ng ười" -> "Người", "khôn g" -> "không").
+ */
+export function repairBrokenVietnameseWords(input: string): string {
+  if (!input) return input;
+  // Re-attach any floating combining diacritics and normalize to NFC first
+  let text = input.replace(/\s+([\u0300-\u036f])/g, "$1").normalize("NFC");
+  // Pass 1: repair broken consonant onsets & split medial vowels first (so "đó p hải" -> "đó phải")
+  text = repairBrokenVietnameseWordsPass(text, "onsetAndMedial");
+  // Pass 2: repair broken final codas & off-glides (e.g. "Tướn g" -> "Tướng", "khôn g" -> "không")
+  text = repairBrokenVietnameseWordsPass(text, "coda");
+  // Pass 3: second onset pass for rare doubly-split words like "T ướn g" -> "T ướng" -> "Tướng"
+  text = repairBrokenVietnameseWordsPass(text, "onsetAndMedial");
+  return text;
+}
+
 /**
  * Checks whether an ASCII token is clearly an English/foreign word rather than an unaccented Vietnamese word.
  */
@@ -484,6 +1231,7 @@ export function normalizeTextForSpeech(raw: string): string {
     .replace(/\u00A0/g, " ");
 
   text = collapseSpacedLetters(text);
+  text = repairBrokenVietnameseWords(text);
 
   const isEnglishContext = isPredominantlyEnglish(
     text.replace(/https?:\/\/\S+/gi, "").replace(/\bwww\.\S+/gi, ""),
