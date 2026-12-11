@@ -12,25 +12,23 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'icon.svg',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
+        includeAssets: [],
+        includeManifestIcons: false,
         manifest: {
           id: '/',
           name: 'Sách Nói Free For Everyone',
           short_name: 'Sách Nói',
           description:
             'Đọc sách nói PDF miễn phí với giọng nam, nữ tự nhiên, hỗ trợ nghe ngoại tuyến không cần Wi-Fi.',
+          lang: 'vi',
           theme_color: '#1B4332',
           background_color: '#F9F7F2',
           display: 'standalone',
           orientation: 'portrait-primary',
           start_url: '/',
           scope: '/',
+          prefer_related_applications: false,
+          categories: ['books', 'education'],
           icons: [
             {
               src: '/pwa-192x192.png',

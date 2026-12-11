@@ -34,7 +34,7 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|assets/|sw\\.js|registerSW\\.js|workbox-|manifest\\.webmanifest|.*\\.(?:png|svg|ico|js|mjs|css|woff2?|webmanifest|json)).*)",
       "destination": "/index.html"
     }
   ]
