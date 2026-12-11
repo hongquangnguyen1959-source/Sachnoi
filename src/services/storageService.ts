@@ -1,5 +1,8 @@
 import type { BookItem, BookmarkItem, ReaderPreferences } from "../types";
-import { repairBrokenVietnameseWords } from "../utils/speechText";
+import {
+  rebalanceSentenceSegments,
+  repairBrokenVietnameseWords,
+} from "../utils/speechText";
 
 const DB_NAME = "van_thanh_audiobook_db";
 const DB_VERSION = 2;
@@ -91,13 +94,23 @@ export async function loadSavedBooks(): Promise<BookItem[]> {
             }
             return seg;
           });
+          const {
+            segments: rebalancedSegments,
+            changed: rebalancedChanged,
+            remapIndex,
+          } = rebalanceSentenceSegments(fixedSegments);
+          if (rebalancedChanged) changed = true;
+
           if (!changed) return book;
           const updatedBook: BookItem = {
             ...book,
             title: fixedTitle,
-            segments: fixedSegments,
+            lastSegmentIndex: rebalancedChanged
+              ? remapIndex(book.lastSegmentIndex || 0)
+              : book.lastSegmentIndex,
+            segments: rebalancedSegments,
           };
-          // Silently persist cleaned text back to IndexedDB so existing books stay fixed
+          // Silently persist cleaned & sentence-rebalanced text back to IndexedDB so existing books stay fixed
           void saveBook(updatedBook);
           return updatedBook;
         });

@@ -1125,6 +1125,266 @@ export function repairBrokenVietnameseWords(input: string): string {
   return text;
 }
 
+// ---------------------------------------------------------------------------
+// Complete-Sentence Segmentation & Cross-Segment Boundary Rebalancing
+// ---------------------------------------------------------------------------
+
+const SENTENCE_TERMINAL_RE = /[.!?…:]["”'’)\]]*$/;
+const CONTINUATION_START_RE =
+  /^[a-zàáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ,;:.!?…”"’')\]—–-]/;
+const NON_SENTENCE_ABBREV_RE =
+  /(?:^|[\s(“"'])(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|No|TP|Tp|GS|TS|PGS|ThS|BS|KS|VD|Tr|v\.v)\.$/i;
+
+/**
+ * Finds the character index immediately after the FIRST complete sentence ending
+ * (including any attached closing quotes/brackets like `."` or `!)`) in `text`.
+ * Returns -1 if no complete sentence terminator exists in `text`.
+ */
+export function findSentenceEndIndex(text: string): number {
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const ch = text[i];
+    if (ch !== "." && ch !== "!" && ch !== "?" && ch !== "…") continue;
+
+    // Consume contiguous terminal punctuation (e.g., "...", "?!", "!!")
+    let end = i + 1;
+    while (end < len && (text[end] === "." || text[end] === "!" || text[end] === "?" || text[end] === "…")) {
+      end++;
+    }
+
+    // Skip decimal numbers like 3.14 or 1.000
+    if (
+      ch === "." &&
+      end === i + 1 &&
+      i > 0 &&
+      /\d/.test(text[i - 1]) &&
+      end < len &&
+      /\d/.test(text[end])
+    ) {
+      continue;
+    }
+
+    // Skip abbreviations like Mr., Dr., TP., GS., TS., v.v.
+    if (ch === "." && end === i + 1) {
+      const prefix = text.slice(Math.max(0, i - 10), end);
+      if (NON_SENTENCE_ABBREV_RE.test(prefix)) {
+        continue;
+      }
+    }
+
+    // Consume attached closing quotes or brackets immediately following punctuation
+    while (end < len && /["”'’)\]]/.test(text[end])) {
+      end++;
+    }
+
+    // Valid sentence boundary must be at end of text OR followed by whitespace
+    if (end >= len || /\s/.test(text[end])) {
+      return end;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Splits a paragraph into complete sentences (never breaking inside abbreviations or decimals).
+ */
+export function splitIntoCompleteSentences(paragraph: string): string[] {
+  const cleaned = paragraph.replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+
+  const sentences: string[] = [];
+  let rest = cleaned;
+
+  while (rest.length > 0) {
+    const endIdx = findSentenceEndIndex(rest);
+    if (endIdx === -1 || endIdx >= rest.length) {
+      sentences.push(rest.trim());
+      break;
+    }
+    const piece = rest.slice(0, endIdx).trim();
+    if (piece) sentences.push(piece);
+    rest = rest.slice(endIdx).trim();
+  }
+
+  return sentences;
+}
+
+/**
+ * Splits a paragraph into natural reading segments strictly at COMPLETE sentence boundaries.
+ * - Normal multi-sentence paragraphs group up to `targetMaxChars` (~420 chars).
+ * - Long single sentences (up to `hardMaxChars` = 950 chars) are NEVER chopped mid-sentence,
+ *   ensuring the active yellow highlight always covers the entire sentence from start to period.
+ * - Only extreme run-on sentences (> 950 chars without any period) split cleanly at a balanced
+ *   clause separator (`;`, `:`, `—`, `,`) without ever leaving tiny orphan words.
+ */
+export function splitParagraphByCompleteSentences(
+  paragraph: string,
+  targetMaxChars = 420,
+  hardMaxChars = 950,
+): string[] {
+  const cleaned = paragraph.replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= targetMaxChars) return [cleaned];
+
+  const sentences = splitIntoCompleteSentences(cleaned);
+  const chunks: string[] = [];
+  let current = "";
+
+  const pushGiantSentence = (sentence: string) => {
+    if (sentence.length <= hardMaxChars) {
+      chunks.push(sentence);
+      return;
+    }
+    // Split giant 950+ char run-on sentence only at balanced clause separators (; : — – ,)
+    const clauses = sentence.split(/(?<=[;:—–,])\s+/);
+    let piece = "";
+    for (let i = 0; i < clauses.length; i++) {
+      const clause = clauses[i];
+      if (!piece) {
+        piece = clause;
+      } else if (piece.length + clause.length + 1 <= hardMaxChars) {
+        piece = `${piece} ${clause}`;
+      } else {
+        chunks.push(piece);
+        piece = clause;
+      }
+    }
+    if (piece) {
+      // Avoid leaving a tiny orphan tail (< 120 chars) by attaching it to the previous chunk
+      if (piece.length < 120 && chunks.length > 0) {
+        chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${piece}`;
+      } else {
+        chunks.push(piece);
+      }
+    }
+  };
+
+  for (const sentence of sentences) {
+    if (!sentence) continue;
+    if (!current) {
+      if (sentence.length <= hardMaxChars) {
+        current = sentence;
+      } else {
+        pushGiantSentence(sentence);
+      }
+    } else if (current.length + sentence.length + 1 <= targetMaxChars) {
+      current = `${current} ${sentence}`;
+    } else {
+      chunks.push(current);
+      if (sentence.length <= hardMaxChars) {
+        current = sentence;
+      } else {
+        current = "";
+        pushGiantSentence(sentence);
+      }
+    }
+  }
+
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+export interface SentenceSegmentLike {
+  id: string;
+  index: number;
+  pageNumber: number;
+  text: string;
+  isHeading?: boolean;
+  continuesPrevious?: boolean;
+}
+
+/**
+ * Rebalances segments so no prose segment ends mid-sentence when the next segment holds
+ * the trailing words of that sentence (fixes both PDF page-break splits and older saved books
+ * where a sentence like "...không hề | sai." was previously cut before its period).
+ */
+export function rebalanceSentenceSegments<T extends SentenceSegmentLike>(
+  segments: T[],
+  hardMaxChars = 1100,
+): { segments: T[]; changed: boolean; remapIndex: (oldIdx: number) => number } {
+  if (segments.length <= 1) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  const work: Array<T & { _origIndex: number }> = segments.map((seg, idx) => ({
+    ...seg,
+    text: seg.text.trim(),
+    _origIndex: idx,
+  }));
+
+  let changed = false;
+
+  for (let i = 0; i < work.length - 1; i++) {
+    const cur = work[i];
+    const next = work[i + 1];
+
+    if (!cur.text || !next.text) continue;
+    if (cur.isHeading || next.isHeading) continue;
+
+    // Already ends cleanly on sentence-terminal punctuation -> nothing to pull forward
+    if (SENTENCE_TERMINAL_RE.test(cur.text)) continue;
+
+    // Only pull continuation words from `next` when `next` truly continues `cur`'s sentence
+    const isContinuation =
+      next.continuesPrevious === true || CONTINUATION_START_RE.test(next.text);
+    if (!isContinuation) continue;
+
+    const endIdx = findSentenceEndIndex(next.text);
+
+    if (endIdx !== -1 && endIdx < next.text.length) {
+      const tail = next.text.slice(0, endIdx).trim();
+      const remainder = next.text.slice(endIdx).trim();
+      if (tail && cur.text.length + tail.length + 1 <= hardMaxChars) {
+        const joiner = /^[,.;:!?…”"’')\]]/.test(tail) ? "" : " ";
+        cur.text = `${cur.text}${joiner}${tail}`;
+        next.text = remainder;
+        changed = true;
+      }
+    } else if (cur.text.length + next.text.length + 1 <= hardMaxChars) {
+      // Entire `next` segment finishes (or continues) `cur`'s sentence -> merge cleanly
+      const joiner = /^[,.;:!?…”"’')\]]/.test(next.text) ? "" : " ";
+      cur.text = `${cur.text}${joiner}${next.text}`;
+      next.text = "";
+      changed = true;
+      // Re-check the same `cur` against the following segment if still unfinished
+      work.splice(i + 1, 1);
+      i--;
+    }
+  }
+
+  const filtered = work.filter((seg) => seg.text.length > 0);
+  if (filtered.length !== segments.length) {
+    changed = true;
+  }
+
+  if (!changed) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  // Build mapping from old index -> new index so book.lastSegmentIndex stays accurate
+  const oldToNew = new Map<number, number>();
+  const finalSegments: T[] = filtered.map((item, newIdx) => {
+    oldToNew.set(item._origIndex, newIdx);
+    const { _origIndex: _ignored, ...rest } = item;
+    return {
+      ...(rest as unknown as T),
+      index: newIdx,
+    };
+  });
+
+  const remapIndex = (oldIdx: number): number => {
+    if (finalSegments.length === 0) return 0;
+    const clampedOld = Math.max(0, Math.min(oldIdx, segments.length - 1));
+    for (let probe = clampedOld; probe >= 0; probe--) {
+      const mapped = oldToNew.get(probe);
+      if (mapped !== undefined) return mapped;
+    }
+    return 0;
+  };
+
+  return { segments: finalSegments, changed: true, remapIndex };
+}
+
 /**
  * Checks whether an ASCII token is clearly an English/foreign word rather than an unaccented Vietnamese word.
  */

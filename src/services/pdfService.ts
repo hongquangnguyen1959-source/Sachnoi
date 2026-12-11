@@ -3,7 +3,9 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import type { BookItem, BookSegment } from "../types";
 import {
   collapseSpacedLetters,
+  rebalanceSentenceSegments,
   repairBrokenVietnameseWords,
+  splitParagraphByCompleteSentences,
 } from "../utils/speechText";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -38,47 +40,11 @@ function isLikelyHeading(line: string): boolean {
 }
 
 /**
- * Splits a long paragraph into natural narration chunks (~260-460 chars)
- * breaking strictly at sentence endings so the narrator sounds natural and smooth.
+ * Splits a long paragraph strictly at complete sentence boundaries so highlighting and
+ * speech never stop awkwardly mid-sentence (leaving orphan words before a period).
  */
 function splitParagraphIntoChunks(paragraph: string, maxChars = 420): string[] {
-  const cleaned = paragraph.replace(/\s+/g, " ").trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= maxChars) return [cleaned];
-
-  // Split by sentence punctuation while keeping punctuation attached
-  const sentences = cleaned.match(/[^.!?…]+[.!?…]+(?:\s+|$)|[^.!?…]+$/g) || [cleaned];
-  const chunks: string[] = [];
-  let current = "";
-
-  for (const rawSentence of sentences) {
-    const sentence = rawSentence.trim();
-    if (!sentence) continue;
-
-    if (current.length + sentence.length + 1 <= maxChars) {
-      current = current ? `${current} ${sentence}` : sentence;
-    } else {
-      if (current) chunks.push(current);
-      if (sentence.length <= maxChars) {
-        current = sentence;
-      } else {
-        // Fallback: split very long single sentence at commas or spaces
-        const words = sentence.split(" ");
-        let piece = "";
-        for (const word of words) {
-          if (piece.length + word.length + 1 <= maxChars) {
-            piece = piece ? `${piece} ${word}` : word;
-          } else {
-            if (piece) chunks.push(piece);
-            piece = word;
-          }
-        }
-        current = piece;
-      }
-    }
-  }
-  if (current) chunks.push(current);
-  return chunks;
+  return splitParagraphByCompleteSentences(paragraph, maxChars, 950);
 }
 
 function extractParagraphsFromTextItems(items: PdfTextItem[]): Array<{ text: string; isHeading: boolean }> {
@@ -339,13 +305,16 @@ export async function parsePdfFile(
 
   await loadingTask.destroy();
 
-  if (segments.length === 0) {
+  // Rebalance any sentences split across PDF page breaks so every segment ends on a full sentence
+  const { segments: balancedSegments } = rebalanceSentenceSegments(segments);
+
+  if (balancedSegments.length === 0) {
     throw new Error(
       "Không tìm thấy lớp văn bản trong tệp PDF này (có thể đây là tệp ảnh quét). Vui lòng chọn tệp PDF có chữ có thể bôi đen.",
     );
   }
 
-  const totalWords = segments.reduce(
+  const totalWords = balancedSegments.reduce(
     (sum, seg) => sum + seg.text.split(/\s+/).filter(Boolean).length,
     0,
   );
@@ -363,7 +332,7 @@ export async function parsePdfFile(
     hasPdfBinary: true,
     createdAt: Date.now(),
     lastSegmentIndex: 0,
-    segments,
+    segments: balancedSegments,
   };
 
   return { book, pdfBuffer: storageBuffer };
