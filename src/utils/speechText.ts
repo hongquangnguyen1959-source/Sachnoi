@@ -1293,6 +1293,18 @@ export interface SentenceSegmentLike {
   continuesPrevious?: boolean;
 }
 
+const LIST_ITEM_START_RE = /^(?:\d{1,2}[.)]\s+|[•▪◦●■□–—-]\s+)/;
+const UPPERCASE_START_RE =
+  /^[A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ]/;
+
+/**
+ * Checks whether a line or segment begins with a numbered or bulleted list marker
+ * (e.g. "1. ", "2. ", "1) ", "- ", "• ").
+ */
+export function isListItemStart(text: string): boolean {
+  return LIST_ITEM_START_RE.test(text.trim());
+}
+
 /**
  * Rebalances segments so no prose segment ends mid-sentence when the next segment holds
  * the trailing words of that sentence (fixes both PDF page-break splits and older saved books
@@ -1321,6 +1333,18 @@ export function rebalanceSentenceSegments<T extends SentenceSegmentLike>(
     if (!cur.text || !next.text) continue;
     if (cur.isHeading || next.isHeading) continue;
 
+    // Never glue a numbered/bulleted list item onto the previous paragraph or list item
+    if (LIST_ITEM_START_RE.test(next.text)) continue;
+
+    // If current segment is a numbered/bulleted list item, only pull a lowercase/explicit continuation
+    if (
+      LIST_ITEM_START_RE.test(cur.text) &&
+      next.continuesPrevious !== true &&
+      UPPERCASE_START_RE.test(next.text)
+    ) {
+      continue;
+    }
+
     // Already ends cleanly on sentence-terminal punctuation -> nothing to pull forward
     if (SENTENCE_TERMINAL_RE.test(cur.text)) continue;
 
@@ -1328,6 +1352,7 @@ export function rebalanceSentenceSegments<T extends SentenceSegmentLike>(
     const isCrossPageCapitalContinuation =
       next.pageNumber > cur.pageNumber &&
       cur.text.length >= 30 &&
+      !LIST_ITEM_START_RE.test(cur.text) &&
       !/^(?:[-–—•▪◦●*]\s|\d+[.)]\s|(?:chương|phần|mục|bài|quyển|tập|hồi|chapter|part|section)\b)/i.test(
         next.text,
       );
@@ -1734,6 +1759,403 @@ export function stripRepeatingRunningHeaders<T extends SentenceSegmentLike>(
   return { segments: keptSegments, changed: true, remapIndex };
 }
 
+// ---------------------------------------------------------------------------
+// Inline Numbered List Splitting (e.g. "...sau đây: 1. Có... 2. Có... 3. Có...")
+// ---------------------------------------------------------------------------
+
+const NON_LIST_PRECEDING_WORD_RE =
+  /(?:ngày|tháng|năm|số|trang|tr\.?|chương|phần|mục|bài|điều|khoản|quyển|tập|lần|thứ|hồi|câu|hình|bảng|tầng|quận|phường|nhóm|lớp|hạng|cấp|loại|giai đoạn|bước|điểm|mốc|kỳ|tòa|căn|lô|đội|khu|khối)\s+$/i;
+
+const INLINE_NUM_MARKER_RE =
+  /(?:^|(?<=[\s:.;!?…]))(\d{1,2})([.)])\s+(?=[A-ZÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬĐÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ“"'])/g;
+
+/**
+ * Splits inline sequential numbered lists (such as `...sau đây: 1. Có sức khỏe 2. Có món ăn 3. Có giấc ngủ...`)
+ * into separate standalone segments so each numbered item renders cleanly on its own line.
+ */
+export function splitInlineNumberedListSegments<T extends SentenceSegmentLike>(
+  segments: T[],
+): { segments: T[]; changed: boolean; remapIndex: (oldIdx: number) => number } {
+  if (segments.length === 0) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  let changed = false;
+  const oldToNew = new Map<number, number>();
+  const output: T[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const trimmed = seg.text.trim();
+
+    if (seg.isHeading || !trimmed) {
+      oldToNew.set(i, output.length);
+      output.push({ ...seg, index: output.length });
+      continue;
+    }
+
+    // Collect candidate numbered markers inside this segment
+    interface MarkerHit {
+      pos: number;
+      num: number;
+      delim: string;
+    }
+    const hits: MarkerHit[] = [];
+    INLINE_NUM_MARKER_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = INLINE_NUM_MARKER_RE.exec(trimmed)) !== null) {
+      const pos = m.index;
+      const num = Number(m[1]);
+      const delim = m[2];
+      if (num < 1 || num > 30) continue;
+      if (pos > 0) {
+        const before = trimmed.slice(Math.max(0, pos - 24), pos);
+        if (NON_LIST_PRECEDING_WORD_RE.test(before)) continue;
+      }
+      hits.push({ pos, num, delim });
+    }
+
+    // Find split positions that belong to a genuine ascending list sequence (e.g. 1., 2., 3. or k., k+1.)
+    const splitPositions: number[] = [];
+
+    if (hits.length >= 2) {
+      // Find longest contiguous or strictly ascending sequence (+1 step) with matching delimiter
+      const validIndices = new Set<number>();
+      for (let h = 0; h < hits.length; h++) {
+        const prevHit = h > 0 ? hits[h - 1] : null;
+        const nextHit = h + 1 < hits.length ? hits[h + 1] : null;
+        const linksPrev =
+          prevHit !== null &&
+          prevHit.delim === hits[h].delim &&
+          hits[h].num === prevHit.num + 1;
+        const linksNext =
+          nextHit !== null &&
+          nextHit.delim === hits[h].delim &&
+          nextHit.num === hits[h].num + 1;
+        if (linksPrev || linksNext) {
+          validIndices.add(h);
+        }
+      }
+      for (const hIdx of validIndices) {
+        if (hits[hIdx].pos > 0) {
+          splitPositions.push(hits[hIdx].pos);
+        }
+      }
+    } else if (hits.length === 1 && hits[0].pos > 0 && hits[0].num === 1) {
+      // Single "1. ..." after a colon intro (e.g. "...sau đây: 1. ..."), especially if next segment starts with "2."
+      const beforeChar = trimmed.slice(0, hits[0].pos).trimEnd();
+      const nextSegText = i + 1 < segments.length ? segments[i + 1].text.trim() : "";
+      const nextStartsWithTwo = new RegExp(`^2\\${hits[0].delim}\\s+`).test(nextSegText);
+      if (beforeChar.endsWith(":") && nextStartsWithTwo) {
+        splitPositions.push(hits[0].pos);
+      }
+    }
+
+    if (splitPositions.length === 0) {
+      oldToNew.set(i, output.length);
+      output.push({ ...seg, index: output.length });
+      continue;
+    }
+
+    changed = true;
+    oldToNew.set(i, output.length);
+
+    const uniqueSplits = Array.from(new Set(splitPositions)).sort((a, b) => a - b);
+    const cuts = [0, ...uniqueSplits, trimmed.length];
+    let subCount = 0;
+    for (let c = 0; c < cuts.length - 1; c++) {
+      const piece = trimmed.slice(cuts[c], cuts[c + 1]).trim();
+      if (!piece) continue;
+      const isListPiece = LIST_ITEM_START_RE.test(piece);
+      output.push({
+        ...seg,
+        id: subCount === 0 ? seg.id : `${seg.id}-li-${subCount}`,
+        index: output.length,
+        text: piece,
+        continuesPrevious: subCount === 0 && !isListPiece ? seg.continuesPrevious : false,
+      });
+      subCount++;
+    }
+  }
+
+  if (!changed) {
+    return { segments, changed: false, remapIndex: (idx) => idx };
+  }
+
+  const remapIndex = (oldIdx: number): number => {
+    if (output.length === 0) return 0;
+    const clampedOld = Math.max(0, Math.min(oldIdx, segments.length - 1));
+    return oldToNew.get(clampedOld) ?? 0;
+  };
+
+  return { segments: output, changed: true, remapIndex };
+}
+
+/**
+ * Checks whether an unaccented ASCII word could be a toneless Vietnamese entering-tone syllable
+ * (e.g. "mot", "hoc", "sach", "cach" written without diacritics).
+ */
+function isTonelessVietnameseEnteringSyllable(lower: string): boolean {
+  const m = lower.match(
+    /^(?:ngh|ch|gh|gi|kh|ng|nh|ph|qu|th|tr|[bcdghklmnpqrstvx])?([aeiouy]{1,3})(c|ch|p|t)$/,
+  );
+  if (!m) return false;
+  const nucleus = m[1];
+  const coda = m[2];
+  if (!VN_VALID_NUCLEI.has(nucleus)) return false;
+  if (VN_OPEN_ONLY_NUCLEI.has(nucleus)) return false;
+  if (coda === "ch" && !/^(a|e|i|y|oa|ue|uy)$/.test(nucleus)) return false;
+  return true;
+}
+
+// Common capitalized Vietnamese words/country/person names that must NOT be flipped to English
+// just because they appear next to a foreign name (e.g. "Thomas Chatterton, nhà thơ Anh")
+const VIETNAMESE_CAPITALIZED_WORDS = new Set([
+  "anh",
+  "ba",
+  "bac",
+  "ban",
+  "bao",
+  "bay",
+  "ben",
+  "bi",
+  "binh",
+  "bo",
+  "bon",
+  "cac",
+  "cai",
+  "cam",
+  "can",
+  "cao",
+  "cha",
+  "chi",
+  "chin",
+  "cho",
+  "chu",
+  "chua",
+  "chung",
+  "co",
+  "con",
+  "cong",
+  "cu",
+  "cua",
+  "cung",
+  "da",
+  "dai",
+  "dan",
+  "dang",
+  "dao",
+  "dat",
+  "dau",
+  "day",
+  "de",
+  "dem",
+  "den",
+  "di",
+  "dieu",
+  "do",
+  "doi",
+  "dong",
+  "du",
+  "duc",
+  "dung",
+  "duoc",
+  "duoi",
+  "em",
+  "gia",
+  "giai",
+  "giang",
+  "giao",
+  "gio",
+  "giua",
+  "ha",
+  "hai",
+  "han",
+  "hang",
+  "hanh",
+  "hay",
+  "he",
+  "het",
+  "hien",
+  "hieu",
+  "hoa",
+  "hoac",
+  "hoang",
+  "hoc",
+  "hoi",
+  "hom",
+  "hon",
+  "hong",
+  "hung",
+  "huong",
+  "khi",
+  "khoa",
+  "khong",
+  "khu",
+  "kia",
+  "kim",
+  "la",
+  "lai",
+  "lam",
+  "lan",
+  "lang",
+  "le",
+  "len",
+  "lich",
+  "lien",
+  "linh",
+  "loai",
+  "loi",
+  "long",
+  "luc",
+  "luon",
+  "ly",
+  "ma",
+  "mai",
+  "manh",
+  "mat",
+  "may",
+  "me",
+  "mien",
+  "minh",
+  "moi",
+  "mot",
+  "mua",
+  "muc",
+  "muoi",
+  "muon",
+  "my",
+  "nam",
+  "nao",
+  "nay",
+  "nen",
+  "neu",
+  "nga",
+  "ngai",
+  "ngay",
+  "nghe",
+  "nghi",
+  "ngoc",
+  "ngoai",
+  "nguoi",
+  "nguyen",
+  "nha",
+  "nhan",
+  "nhat",
+  "nhieu",
+  "nhu",
+  "nhung",
+  "noi",
+  "nuoc",
+  "ong",
+  "phai",
+  "pham",
+  "phan",
+  "phap",
+  "phat",
+  "phi",
+  "phong",
+  "phu",
+  "phuc",
+  "phuong",
+  "qua",
+  "quan",
+  "quang",
+  "que",
+  "quoc",
+  "quy",
+  "ra",
+  "rat",
+  "rieng",
+  "roi",
+  "rong",
+  "sang",
+  "sao",
+  "sau",
+  "se",
+  "sinh",
+  "so",
+  "song",
+  "su",
+  "ta",
+  "tai",
+  "tam",
+  "tan",
+  "tao",
+  "tat",
+  "tay",
+  "ten",
+  "thai",
+  "tham",
+  "than",
+  "thang",
+  "thanh",
+  "thao",
+  "that",
+  "thay",
+  "the",
+  "them",
+  "theo",
+  "thi",
+  "thien",
+  "thoi",
+  "thu",
+  "thua",
+  "thuc",
+  "thuy",
+  "tien",
+  "tieng",
+  "tinh",
+  "to",
+  "toan",
+  "toi",
+  "tong",
+  "tot",
+  "tra",
+  "trai",
+  "tran",
+  "trang",
+  "tren",
+  "tri",
+  "trieu",
+  "trinh",
+  "trong",
+  "trung",
+  "truoc",
+  "tu",
+  "tuan",
+  "tung",
+  "tuoi",
+  "tuong",
+  "tuy",
+  "tuyen",
+  "va",
+  "vai",
+  "van",
+  "vao",
+  "vay",
+  "ve",
+  "vi",
+  "viec",
+  "vien",
+  "viet",
+  "vinh",
+  "vo",
+  "voi",
+  "von",
+  "vu",
+  "vua",
+  "vung",
+  "vuong",
+  "xa",
+  "xem",
+  "xin",
+  "xua",
+  "xuan",
+  "xuong",
+  "yeu",
+]);
+
 /**
  * Checks whether an ASCII token is clearly an English/foreign word rather than an unaccented Vietnamese word.
  */
@@ -1766,15 +2188,30 @@ export function isClearlyEnglishWord(rawWord: string): boolean {
   if (/([bcdfghjklmnpqrstvwxz])\1/.test(lower)) return true;
 
   // Impossible consonant clusters in Vietnamese
-  if (/(sh|wh|ck|kn|wr|ght|st|sp|sc|sk|sl|sm|sn|sw|br|cr|dr|fr|gr|pr|bl|cl|fl|gl|pl|str|spr|scr|tch|dge|tion|sion|ment|ness|less|able|ible|ous|ive|ing)/.test(lower)) {
+  if (
+    /(sh|wh|ck|kn|wr|ght|st|sp|sc|sk|sl|sm|sn|sw|tw|dw|br|cr|dr|fr|gr|pr|bl|cl|fl|gl|pl|str|spr|scr|tch|dge|tion|sion|ment|ness|less|able|ible|ous|ive|ing)/.test(
+      lower,
+    )
+  ) {
     return true;
   }
 
   // Double 'ee' or 'oo' vowels don't appear in standard Vietnamese (except rare loanwords)
-  if (/(ee|oo|ea|ou|ow|ey|ay|oy|aw|ew|ie$)/.test(lower)) return true;
+  if (/(ee|oo|ea|ou|ow|ey|oy|aw|ew|ie$)/.test(lower)) return true;
 
   // Multi-syllable ASCII word (> 7 letters without Vietnamese diacritics, e.g., "Carnegie", "Universal")
   if (lower.length >= 8) return true;
+
+  // Phonotactic check: any 4+ letter pure-ASCII word that CANNOT be a valid Vietnamese syllable
+  // (nor a toneless entering-tone Vietnamese syllable like "sach"/"hoc") is English/foreign
+  // (catches Freud, Hardy, Henry, George, Twain, Lincoln, Capone, Elon, Plato, Sigmund, etc.)
+  if (
+    lower.length >= 4 &&
+    !isValidVietnameseSyllable(lower) &&
+    !isTonelessVietnameseEnteringSyllable(lower)
+  ) {
+    return true;
+  }
 
   return false;
 }
@@ -1836,17 +2273,41 @@ export function normalizeTextForSpeech(raw: string): string {
   let text = raw
     // Strip copyright/trademark/bullet noise
     .replace(/[©®™•▪◦●■□§†‡~|]/g, " ")
-    // Collapse spaced-out single letters (e.g. "Đ Ắ C N H Â N T Â M")
+    // Replace non-breaking spaces
     .replace(/\u00A0/g, " ");
 
   text = collapseSpacedLetters(text);
   text = repairBrokenVietnameseWords(text);
+
+  // Add gentle breath pause before quoted speech after reporting verbs before stripping quotation marks
+  text = text.replace(
+    /(nói|bảo|hỏi|đáp|kể|viết|nhấn mạnh|chia sẻ|nhắn nhủ|khuyên|gọi là)\s*:\s*([“"‘'])/giu,
+    "$1, $2",
+  );
+
+  // Strip ALL quotation mark characters so Vietnamese/English TTS never vocalizes "dấu ngoặc kép"
+  // Preserves internal apostrophes inside English contractions & possessives (e.g. "don't", "Carnegie's")
+  text = text
+    .replace(/["“”„‟«»‹›]/g, "")
+    .replace(/(^|[\s(\[—–,:;])[‘'’]+/g, "$1")
+    .replace(/[‘'’]+(?=[\s)\].,!?;:…—–]|$)/g, "");
 
   const isEnglishContext = isPredominantlyEnglish(
     text.replace(/https?:\/\/\S+/gi, "").replace(/\bwww\.\S+/gi, ""),
   );
   const dotWord = isEnglishContext ? " dot " : " chấm ";
   const atWord = isEnglishContext ? " at " : " a còng ";
+
+  // Pronounce "&" naturally according to surrounding language
+  text = text.replace(
+    /([A-Za-zÀ-ỹ]+)\s*&\s*([A-Za-zÀ-ỹ]+)/g,
+    (_m, left: string, right: string) => {
+      const enAmp =
+        isEnglishContext ||
+        (!VIETNAMESE_DIACRITICS_RE.test(left) && !VIETNAMESE_DIACRITICS_RE.test(right));
+      return `${left}${enAmp ? " and " : " và "}${right}`;
+    },
+  );
 
   // Clean emails (e.g., info@firstnews.com.vn -> info a còng firstnews chấm com chấm vn)
   text = text.replace(
@@ -1892,8 +2353,9 @@ export interface BilingualRun {
 
 /**
  * Splits a normalized sentence into contiguous Vietnamese and English phrase runs.
- * Used by Device TTS (instant zero-latency voice switching) to pronounce embedded English
- * phrases like "First News", "Dale Carnegie", or "Share by" in English rather than Vietnamese.
+ * Used by Neural TTS and Device TTS to pronounce embedded English names & phrases
+ * (e.g. "Freud", "Thomas Hardy", "Benjamin Franklin", "Dale Carnegie", "First News")
+ * with authentic English pronunciation while keeping Vietnamese prose in Vietnamese.
  */
 export function splitSentenceIntoBilingualRuns(sentence: string): BilingualRun[] {
   const trimmed = sentence.trim();
@@ -1916,6 +2378,24 @@ export function splitSentenceIntoBilingualRuns(sentence: string): BilingualRun[]
     }
     return "vi";
   });
+
+  // Propagate English to adjacent capitalized unaccented foreign proper-name tokens
+  // (e.g. "Al Capone", "Lee Iacocca", "Tim Cook", "John D. Rockefeller") while protecting Vietnamese words like "Anh", "Nam"
+  for (let i = 0; i < tokenLangs.length; i++) {
+    if (tokenLangs[i] !== "vi") continue;
+    const raw = tokens[i];
+    const bare = raw.replace(/^[^A-Za-zÀ-ỹ]+|[^A-Za-zÀ-ỹ]+$/g, "");
+    if (!/^[A-Z][a-z]*$/.test(bare)) continue;
+    if (VIETNAMESE_CAPITALIZED_WORDS.has(bare.toLowerCase())) continue;
+
+    const prevTokenEndsPunct = i > 0 && /[,.;:!?…—–()]$/.test(tokens[i - 1]);
+    const currEndsPunct = /[,.;:!?…—–()]$/.test(raw);
+    const prevIsEn = i > 0 && !prevTokenEndsPunct && tokenLangs[i - 1] === "en";
+    const nextIsEn = i + 1 < tokenLangs.length && !currEndsPunct && tokenLangs[i + 1] === "en";
+    if (prevIsEn || nextIsEn) {
+      tokenLangs[i] = "en";
+    }
+  }
 
   // Propagate English to neutral connectors between English tokens (avoid stealing Vietnamese "a còng")
   for (let i = 0; i < tokenLangs.length; i++) {

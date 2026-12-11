@@ -4,8 +4,10 @@ import type { BookItem, BookSegment } from "../types";
 import {
   canonicalRunningHeaderKey,
   collapseSpacedLetters,
+  isListItemStart,
   rebalanceSentenceSegments,
   repairBrokenVietnameseWords,
+  splitInlineNumberedListSegments,
   splitParagraphByCompleteSentences,
   stripRepeatingRunningHeaders,
 } from "../utils/speechText";
@@ -221,9 +223,11 @@ function extractParagraphsFromLines(
     if (!lineText) continue;
 
     const lineIsHeading = isLikelyHeading(lineText);
+    const lineIsListItem = isListItemStart(lineText);
     const verticalGap = prevLine ? Math.abs(prevLine.y - line.y) : 0;
     const isNewParagraph =
       lineIsHeading ||
+      lineIsListItem ||
       (prevLine !== null && verticalGap > paragraphThreshold) ||
       (buffer.length > 0 && /[.!?…]$/.test(buffer.trim()) && verticalGap > medianGap * 1.18);
 
@@ -403,9 +407,10 @@ export async function parsePdfFile(
     }
   }
 
-  // Strip any remaining repeating book titles / running headers, then stitch split sentences across page breaks
+  // Strip repeating book titles/running headers, separate inline numbered lists, then stitch cross-page sentences
   const { segments: headerCleanedSegments } = stripRepeatingRunningHeaders(segments, title);
-  const { segments: balancedSegments } = rebalanceSentenceSegments(headerCleanedSegments);
+  const { segments: listSplitSegments } = splitInlineNumberedListSegments(headerCleanedSegments);
+  const { segments: balancedSegments } = rebalanceSentenceSegments(listSplitSegments);
 
   if (balancedSegments.length === 0) {
     throw new Error(

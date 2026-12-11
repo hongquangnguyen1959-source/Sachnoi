@@ -2,6 +2,7 @@ import type { BookItem, BookmarkItem, ReaderPreferences } from "../types";
 import {
   rebalanceSentenceSegments,
   repairBrokenVietnameseWords,
+  splitInlineNumberedListSegments,
   stripRepeatingRunningHeaders,
 } from "../utils/speechText";
 
@@ -103,22 +104,29 @@ export async function loadSavedBooks(): Promise<BookItem[]> {
           if (headersChanged) changed = true;
 
           const {
+            segments: listSplitSegments,
+            changed: listsChanged,
+            remapIndex: remapAfterLists,
+          } = splitInlineNumberedListSegments(headerCleanedSegments);
+          if (listsChanged) changed = true;
+
+          const {
             segments: rebalancedSegments,
             changed: rebalancedChanged,
             remapIndex: remapAfterRebalance,
-          } = rebalanceSentenceSegments(headerCleanedSegments);
+          } = rebalanceSentenceSegments(listSplitSegments);
           if (rebalancedChanged) changed = true;
 
           if (!changed) return book;
           const prevIdx = book.lastSegmentIndex || 0;
-          const nextIdx = remapAfterRebalance(remapAfterHeaders(prevIdx));
+          const nextIdx = remapAfterRebalance(remapAfterLists(remapAfterHeaders(prevIdx)));
           const updatedBook: BookItem = {
             ...book,
             title: fixedTitle,
             lastSegmentIndex: nextIdx,
             segments: rebalancedSegments,
           };
-          // Silently persist cleaned, header-free & sentence-rebalanced text back to IndexedDB
+          // Silently persist cleaned, header-free, list-formatted & sentence-rebalanced text back to IndexedDB
           void saveBook(updatedBook);
           return updatedBook;
         });

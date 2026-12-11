@@ -14,7 +14,7 @@ import type { BookItem, ReadingStyle, VoiceEngine, VoiceGender } from "../types"
 import { loadPdfBuffer } from "../services/storageService";
 import { renderPdfPageToCanvas } from "../services/pdfService";
 import { downloadSegmentAudio } from "../services/ttsAudioService";
-import { collapseSpacedLetters } from "../utils/speechText";
+import { collapseSpacedLetters, isListItemStart } from "../utils/speechText";
 
 type BookBlock =
   | { type: "heading"; pageNumber: number; segment: BookItem["segments"][number] }
@@ -28,10 +28,15 @@ function shouldContinueParagraph(
   prev: BookItem["segments"][number],
   curr: BookItem["segments"][number],
 ): boolean {
-  if (curr.continuesPrevious) return true;
   const prevText = prev.text.trim();
   const currText = curr.text.trim();
   if (!prevText || !currText) return false;
+  // Numbered/bulleted list items (e.g. "1. ", "2. ") ALWAYS start on a new line
+  if (isListItemStart(currText)) return false;
+  if (curr.continuesPrevious) return true;
+  if (isListItemStart(prevText)) {
+    return LOWERCASE_START_RE.test(currText);
+  }
   if (!SENTENCE_END_RE.test(prevText)) return true;
   if (LOWERCASE_START_RE.test(currText)) return true;
   return false;
@@ -569,6 +574,8 @@ export function ReaderView({
               }
 
               const firstSegId = block.segments[0]?.id ?? `p-${blockIdx}`;
+              const isListBlock =
+                block.segments.length > 0 && isListItemStart(block.segments[0].text);
               return (
                 <div key={firstSegId}>
                   {showPageMarker && (
@@ -581,7 +588,9 @@ export function ReaderView({
                     </div>
                   )}
                   <p
-                    className={`font-serif ${proseSizeClass} text-[#26221E] text-justify indent-7 sm:indent-9`}
+                    className={`font-serif ${proseSizeClass} text-[#26221E] text-justify ${
+                      isListBlock ? "pl-5 sm:pl-7 indent-0" : "indent-7 sm:indent-9"
+                    }`}
                   >
                     {block.segments.map((seg, sIdx) => {
                       const isActive = seg.index === currentSegmentIndex;

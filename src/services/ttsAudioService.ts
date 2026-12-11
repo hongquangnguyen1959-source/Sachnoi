@@ -24,7 +24,7 @@ function makeKey(
   style: ReadingStyle,
   isHeading = false,
 ): string {
-  return `neural-v6::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
+  return `neural-v7::${voice}::${style}::${isHeading ? "H" : "P"}::${text.trim()}`;
 }
 
 /**
@@ -41,7 +41,7 @@ export function buildStreamingNarrationUrl(
   const trimmed = text.trim();
   if (!trimmed) return null;
   const params = new URLSearchParams({
-    v: "6",
+    v: "7",
     voice,
     style,
     isHeading: isHeading ? "1" : "0",

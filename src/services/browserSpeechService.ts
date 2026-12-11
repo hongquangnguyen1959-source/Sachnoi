@@ -1,6 +1,7 @@
 import type { ReadingStyle, VoiceGender } from "../types";
 import {
   detectSentenceEmotion,
+  isPredominantlyEnglish,
   normalizeTextForSpeech,
   shapeTextForExpressiveNarration,
 } from "../utils/speechText";
@@ -183,6 +184,28 @@ function resolveBestVoice(
   };
 }
 
+function resolveBestEnglishVoice(gender: VoiceGender): SpeechSynthesisVoice | null {
+  if (!isBrowserSpeechSupported()) return null;
+  const all = window.speechSynthesis.getVoices();
+  const enVoices = all.filter((v) => v.lang.toLowerCase().startsWith("en"));
+  if (enVoices.length === 0) return null;
+
+  const ranked = [...enVoices].sort((a, b) => {
+    const score = (v: SpeechSynthesisVoice) => {
+      const id = `${v.name} ${v.voiceURI}`.toLowerCase();
+      let s = v.lang.toLowerCase() === "en-us" ? 40 : 20;
+      if (id.includes("natural") || id.includes("neural") || id.includes("google")) s += 30;
+      const isMale = /\b(male|andrew|brian|christopher|david|daniel|alex|guy|mark|ryan|google us english male)\b/i.test(id);
+      const isFemale = /\b(female|ava|emma|aria|jenny|samantha|victoria|zira|karen|susan|google us english)\b/i.test(id);
+      if (gender === "male" && isMale) s += 50;
+      if (gender === "female" && isFemale) s += 50;
+      return s;
+    };
+    return score(b) - score(a);
+  });
+  return ranked[0] ?? null;
+}
+
 /**
  * Cleans stray PDF punctuation, URLs, spaced headings, and ALL-CAPS words
  * so speech synthesis pronounces every Vietnamese & English word cleanly.
@@ -285,14 +308,22 @@ export class DeviceSpeechSession {
       const sentenceWeight = 1 / this.sentences.length;
 
       const utterance = new SpeechSynthesisUtterance(sentence);
-      utterance.lang = "vi-VN";
+      const isEnglishSentence = isPredominantlyEnglish(sentence);
+      utterance.lang = isEnglishSentence ? "en-US" : "vi-VN";
 
       const { voice, isNativeGenderMatch } = resolveBestVoice(
         options.gender,
         options.preferredVoiceURI,
       );
 
-      if (voice) {
+      if (isEnglishSentence) {
+        const enVoice = resolveBestEnglishVoice(options.gender);
+        if (enVoice) {
+          utterance.voice = enVoice;
+        } else if (voice) {
+          utterance.voice = voice;
+        }
+      } else if (voice) {
         utterance.voice = voice;
       }
 
